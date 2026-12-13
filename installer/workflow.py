@@ -29,9 +29,9 @@ def ssh_port_state(camera):
     except ConnectionRefusedError:return 'refused'
     except OSError:return 'unknown'
 
-def camera_answers(camera):
-    import subprocess
-    return subprocess.run(['ping','-c','1','-t','2',camera],capture_output=True).returncode==0
+def camera_answers(camera,tries=3):
+    # A camera's Wi-Fi can sleep through the first ping after idle.
+    return any(subprocess.run(['ping','-c','1','-t','2',camera],capture_output=True).returncode==0 for _ in range(tries))
 
 ABANDON_WAIT=900
 OLDER_ATTEMPT=('This attempt was made before v1.6 and its transfer log cannot show whether the firmware image arrived. '
@@ -55,7 +55,7 @@ def stage_command(state,*words):
     """A stage command that works from any folder."""
     return shlex.join([sys.executable,str(Path(__file__).resolve().parent/'eufy_installer.py'),words[0],'--state',str(Path(state).absolute()),*words[1:]])
 
-def set_aside_attempt(state,camera_is_stock=False):
+def set_aside_attempt(state,camera_is_stock=False,camera_mac=None):
     """Set aside an attempt whose app image never reached the camera; sends the camera nothing.
 
     The vendor updater flashes only after every file has downloaded and passed
@@ -80,6 +80,7 @@ def set_aside_attempt(state,camera_is_stock=False):
     # Only a journal started for this attempt can show it; older logs name neither the payload nor the request.
     # In such a journal, no send of the image at all means no response for it ever started.
     journalled=not legacy
+    require(not (journalled and camera_mac is not None),'--camera-mac applies only to an attempt made before v1.6; this one has a transfer log. Run the command without it. Nothing was changed.')
     # An attempt without an id whose log has a journal head is neither format: keep it.
     require(journalled or not any(e.get('event')=='attempt' for e in events),
             'The attempt record and its transfer log do not agree. Use verify; nothing is sent again.')
@@ -110,11 +111,32 @@ def set_aside_attempt(state,camera_is_stock=False):
     if not journalled:
         # The saved address may have gone to another device since. Only the camera's own hardware address,
         # as this computer sees it at that address now, makes the refusals below the camera's.
-        expected=hardware_address(session(state).get('wifi_mac'))
-        require(expected,'This session has no record of the camera\'s Wi-Fi hardware address, so the device at its saved address cannot be identified. Use verify.')
-        require(lan_hardware_address(camera)==expected,
-                'The device at the camera\'s saved address ('+camera+') is not this camera, or this computer cannot see its hardware address '
-                '(it must be on the same network segment). Nothing was changed.')
+        # The account's record can differ from the camera's own; the Eufy app's About Device page shows the one in use.
+        saved=hardware_address(session(state).get('wifi_mac'))
+        typed=camera_mac is not None and re.fullmatch(r'[0-9A-Fa-f]{12}|[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(\1[0-9A-Fa-f]{2}){4}',camera_mac.strip())
+        expected=(hardware_address(camera_mac) if typed else None) if camera_mac is not None else saved
+        require(camera_mac is None or expected,'--camera-mac needs a full hardware address, as the Eufy app shows it. Nothing was changed.')
+        seen=lan_hardware_address(camera)
+        for _ in range(2):
+            if seen:break
+            camera_answers(camera);time.sleep(1);seen=lan_hardware_address(camera)
+        apple='/usr/bin/python3'
+        # Apple's launcher runs the Xcode or Command Line Tools copy, which reports that path.
+        apple_running=sys.executable==apple or sys.executable.startswith(('/Applications/Xcode','/Library/Developer/CommandLineTools/'))
+        require(seen,'This computer has no hardware address for the camera\'s saved address ('+camera+'), so it cannot tell whether that is the camera. '
+                'It must be on the same network segment. Nothing was changed.'+
+                ('' if sys.platform!='darwin' or apple_running else
+                 ' If `arp -n '+camera+'` in Terminal shows an address, run this command with Apple\'s Python instead: '+
+                 shlex.join([apple,*sys.argv])))
+        require(expected,'This session has no record of the camera\'s Wi-Fi hardware address, so the device at its saved address cannot be identified. '
+                'Rerun with --camera-mac and the MAC address from the Eufy app\'s About Device page for this camera.')
+        require(seen==expected,
+                'The device at the camera\'s saved address ('+camera+') does not have '+
+                ('the hardware address you gave' if camera_mac is not None else 'the hardware address your Eufy account records for this camera')+
+                '. Nothing was changed.'+
+                ('' if camera_mac is not None else
+                 ' If the Eufy app\'s About Device page for this camera shows IP address '+camera+
+                 ', rerun with --camera-mac and the MAC address shown on that page.'))
     # Our firmware starts its SSH on every boot unless that was switched off. Without a journal, ask three times.
     for probe in range(1 if journalled else 3):
         if probe:time.sleep(5)
@@ -128,7 +150,9 @@ def set_aside_attempt(state,camera_is_stock=False):
     n=len(list(state.glob('install-attempt-set-aside-*.json')))+1
     save(state/('install-attempt-set-aside-'+str(n)+'.json'),
          {**attempt,'outcome':'not_installed_image_never_delivered' if journalled else 'closed_on_owner_statement_camera_is_stock','set_aside':time.time(),'events':events,
-          **({} if journalled else {'evidence':{'installer_ssh_port':'refused on three probes','camera_answers':True,'hardware_address_matched':True,'server_address_restored':True}})})
+          **({} if journalled else {'evidence':{'installer_ssh_port':'refused on three probes','camera_answers':True,'hardware_address_matched':True,'server_address_restored':True,
+                                    'hardware_address_source':'owner_from_eufy_app' if camera_mac is not None else 'account_record','account_hardware_address':saved,
+                                    'matched_hardware_address':expected}})})
     save(state/'install-set-aside.json',{'time':time.time(),'count':n})
     for name in ('probe.json','install-attempt.json'):(state/name).unlink(missing_ok=True)
     save(state/'state.json',{'schema':1,'phase':'created'})
@@ -567,7 +591,7 @@ def dispatch(a,state):
     if a.command=='verify':device.verify(state);return
     if a.command=='set-aside-attempt':
         require(a.execute,'Add --execute to set the attempt aside; the camera is sent nothing.')
-        set_aside_attempt(state,camera_is_stock=getattr(a,'camera_is_stock',False));return
+        set_aside_attempt(state,camera_is_stock=getattr(a,'camera_is_stock',False),camera_mac=getattr(a,'camera_mac',None));return
     if a.command=='rtsp':device.rtsp_check(state);return
     if not a.execute:
         print(json.dumps({'stage':a.command,'execute':False,'camera_changes':False,'next':'Add --execute only when ready for this stage.'}));return

@@ -40,11 +40,13 @@ def main():
     p.add_argument('--port',type=int,default=8080)
     p.add_argument('--execute',action='store_true',help='Allow the selected camera-changing stage after its preflight.')
     p.add_argument('--camera-is-stock',action='store_true',help='set-aside-attempt: close an attempt made before v1.6 on your statement that the camera runs stock firmware')
+    p.add_argument('--camera-mac',help='set-aside-attempt: the camera\'s MAC address from the Eufy app\'s About Device page, when the account\'s record differs')
     p.add_argument('--validate',action='store_true',help='Wizard: include extended playback validation')
     confirmation=p.add_mutually_exclusive_group()
     confirmation.add_argument('--automated',action='store_true',help='Use automated streaming checks without claiming Home playback verification')
     confirmation.add_argument('--playback-confirmed',action='store_true',help='Owner has tested live video/audio and a fresh HSV clip.')
     a=p.parse_args()
+    require(a.camera_mac is None or a.command=='set-aside-attempt','--camera-mac applies only to set-aside-attempt.')
     if a.command=='wizard':
         from wizard import wizard
         wizard(a);return

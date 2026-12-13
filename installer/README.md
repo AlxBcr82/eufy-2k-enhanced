@@ -116,6 +116,13 @@ needs restoring, it prints the `restore-domain` command to run first. Run
 these from the folder that holds `eufyctl`, or use the full command the
 installer prints.
 
+If it says your computer has no hardware address for the camera, and
+`arp -n CAMERA_IP` in Terminal shows one, run it with Apple's
+`/usr/bin/python3`; it prints that command. If it says the address it sees is
+not the one your Eufy account records, and the Eufy app's About Device page
+shows the camera at that IP address, add `--camera-mac` with the MAC address
+shown on that page. It must still match what your computer sees there.
+
 The printed `--state PATH` command remains available for older sessions and
 explicit recovery. `install-status --state PATH` inspects saved checkpoints
 without contacting the camera. A failed local enrollment after confirmed
