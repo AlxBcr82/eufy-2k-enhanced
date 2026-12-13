@@ -52,6 +52,21 @@ function decoderErrorKinds(line){
 }
 // Level tags catch FFmpeg errors outside our named decoder cases. Keep only
 // categories/counters: raw stderr can contain the authenticated input URL.
+// A new client first receives buffered video in one burst, and the decoder
+// flushes its delayed frames at the end; the rate is counted between the two.
+class SteadyRate {
+  constructor(skipMs=5000){this.skip=skipMs;this.first=this.last=null;this.frames=0;}
+  add(ms){if(this.first===null)this.first=ms;else if(ms>=this.first+this.skip)this.frames++;this.last=ms;}
+  summary(){const span=this.first===null?0:Math.max(0,this.last-this.first-this.skip);
+    return {steady_video_frames:this.frames,steady_seconds:Math.round(span)/1000};}
+}
+// FFmpeg's volumedetect reports the decoded level once, as the stream closes.
+class AudioLevel {
+  constructor(){this.mean=this.peak=null;}
+  add(line){const m=/\[Parsed_volumedetect_\d+ @ [^\]]*\][^\r\n]*\b(mean|max)_volume: (-?\d+(?:\.\d+)?) dB/.exec(line);
+    if(m)this[m[1]==='max'?'peak':'mean']=Number(m[2]);}
+  summary(){return {audio_mean_db:this.mean,audio_peak_db:this.peak};}
+}
 class DecodeDiagnostics {
   constructor(){this.decoderErrors=0;this.ffmpegErrors=0;this.timestampErrors=0;this.networkErrors=0;
     this.decoderErrorCounts={};this.networkErrorCounts={};this.rtspMethodFailures={};}
@@ -178,9 +193,9 @@ async function main(){
   const url=validate(fs.readFileSync(0,'utf8'));
   const started=performance.now(),hostClock=new ObservationClock(started,Date.now());let video=0,audio=0,samples=0,lastVideo=0,lastAudio=0,lastReport=0;
   let pendingOut='',pendingPackets='',pendingAudioPackets='',pendingErr='',reason=null,timingErrors=0,killTimer;
-  const diagnostics=new DecodeDiagnostics();
+  const diagnostics=new DecodeDiagnostics();const level=new AudioLevel();
   const expectedFps=Number(process.env.EUFY_EXPECTED_FPS??'25');
-  let dimensions=null,videoCodec=null,audioRate=null;const timing=new FrameTiming(expectedFps);
+  let dimensions=null,videoCodec=null,audioRate=null;const timing=new FrameTiming(expectedFps);const steady=new SteadyRate();
   // Explicit bench mode: retain numeric compressed timestamps only, never raw logs.
   // Packet PTS may have a different origin from decoded/filter PTS.
   const packets=process.env.EUFY_PACKET_TIMING==='1'?new FrameTiming(expectedFps):null;
@@ -191,25 +206,27 @@ async function main(){
   const decodedAudio=new AudioTiming(),packetAudio=new AudioTiming();
   const child=spawn('ffmpeg',['-hide_banner','-nostdin','-loglevel','repeat+level+info','-xerror','-rtsp_transport','tcp','-i',url,
     '-map','0:v:0','-map','0:a:0','-c:v','wrapped_avframe','-enc_time_base:v','1:90000','-fps_mode:v','passthrough',
-    '-c:a','pcm_s16le','-f','framecrc','pipe:1',
+    '-c:a','pcm_s16le','-af','volumedetect','-f','framecrc','pipe:1',
     ...(packets?['-map','0:v:0','-c:v','copy','-f','framecrc','pipe:3',
       '-map','0:a:0','-c:a','copy','-f','framecrc','pipe:4']:[]),'-nostats'],
     {stdio:packets?['ignore','pipe','pipe','pipe','pipe']:['ignore','pipe','pipe']});
   const elapsed=()=>performance.now()-started;
-  function state(){return {elapsed_seconds:Math.round(elapsed())/1000,video_frames:video,audio_frames:audio,
-    audio_samples:samples,video_stall_seconds:Math.round((elapsed()-lastVideo)/1000),
+  function state(){return {elapsed_seconds:Math.round(elapsed())/1000,video_frames:video,...steady.summary(),audio_frames:audio,
+    audio_samples:samples,video_stall_seconds:finalStallSeconds(stoppedStall,elapsed(),lastVideo),
     audio_stall_seconds:Math.round((elapsed()-lastAudio)/1000),...diagnostics.summary(),
     diagnostic_policy:'FFmpeg error levels and named decode damage fail validation; strict decoding enabled',
     timing_record_errors:timingErrors,video_width:dimensions?.width,
-    video_height:dimensions?.height,video_codec:videoCodec,audio_rate:audioRate,
+    video_height:dimensions?.height,video_codec:videoCodec,audio_rate:audioRate,...level.summary(),
     timing_observation:'dedicated framecrc muxer pipes; checksums discarded',frame_timing:timing.summary(),audio_timing:decodedAudio.summary(),
     ...(packets?{audio_packet_timing:packetAudio.summary(),packet_timing:{...packets.summary(),scope:'compressed stream-copy packet PTS; muxer may rebase origin; not RTP sequence continuity or network arrival jitter'}}:{}),
     host_observation:hostClock.summary(),footage_saved:false};}
-  function stop(why){if(reason)return;reason=why;child.kill('SIGINT');killTimer=setTimeout(()=>child.kill('SIGKILL'),3000);}
+  // Frames the decoder flushes after the stop request must not hide a stall before it.
+  let stoppedStall=null;
+  function stop(why){if(reason)return;reason=why;stoppedStall=elapsed()-lastVideo;child.kill('SIGINT');killTimer=setTimeout(()=>child.kill('SIGKILL'),3000);}
   child.stdout.on('data',chunk=>{
     pendingOut+=chunk;let lines=pendingOut.split('\n');pendingOut=lines.pop();
     try{for(const line of lines){const r=decodedRecords.parse(line);if(!r)continue;
-      if(r.stream===0){video++;lastVideo=elapsed();timing.add(r.ptsSeconds,lastVideo);
+      if(r.stream===0){video++;lastVideo=elapsed();timing.add(r.ptsSeconds,lastVideo);if(!reason)steady.add(lastVideo);
         if(frameEvents)console.log(JSON.stringify(frameObservation(r.ptsSeconds,lastVideo,
           Number(process.hrtime.bigint()/1000n))));}
       else {if(r.samples===null)throw Error('missing decoded audio format');audio++;samples+=r.samples;lastAudio=elapsed();decodedAudio.add(r.ptsSeconds,r.samples,decodedRecords.rates.get(r.stream),lastAudio);}
@@ -236,6 +253,7 @@ async function main(){
       const found=videoDimensions(line);if(found){dimensions=found;videoCodec=/Video: (h264|hevc)\b/.exec(line)[1];}
       const audioFormat=/Stream #\d+:\d+[^\r\n]*Audio: aac[^\r\n]*?\b(\d+) Hz/.exec(line);
       if(audioFormat)audioRate=Number(audioFormat[1]);
+      level.add(line);
       diagnostics.add(line);
     }
     if(pendingErr.length>65536)stop('oversized-diagnostic');
@@ -253,6 +271,7 @@ async function main(){
     if(!hostClock.sample(performance.now(),Date.now()))reason='host-observation-interrupted';
     // A final unterminated diagnostic must not disappear at process exit.
     if(pendingErr.trim())diagnostics.add(pendingErr);
+    level.add(pendingErr);
     const complete=reason==='wall-window-ended'&&video>0&&audio>0&&!pendingOut.trim()&&!pendingPackets.trim()&&!pendingAudioPackets.trim()&&(!packets||packetAudio.records>0)&&elapsed()-lastVideo<30000&&elapsed()-lastAudio<30000;
     const acceptedExit=windowExitAccepted(reason,code,signal);
     const pass=complete&&acceptedExit&&!diagnostics.failed()&&!timingErrors&&hostClock.valid;
@@ -260,5 +279,7 @@ async function main(){
     if(!pass)process.exitCode=1;
   });
 }
-module.exports={videoDimensions,frameTimestamp,packetTimestamp,FrameTiming,AudioTiming,networkErrorKinds,decoderErrorKinds,DecodeDiagnostics,windowExitAccepted,ObservationClock,frameObservation};
+// Seconds without video: as measured at the stop request once there is one, else up to now.
+function finalStallSeconds(atStopMs,nowMs,lastVideoMs){return Math.round((atStopMs??(nowMs-lastVideoMs))/1000);}
+module.exports={finalStallSeconds,videoDimensions,frameTimestamp,packetTimestamp,FrameTiming,AudioTiming,networkErrorKinds,decoderErrorKinds,DecodeDiagnostics,windowExitAccepted,ObservationClock,frameObservation,SteadyRate,AudioLevel};
 if(require.main===module)main().catch(()=>{console.error('Decode watcher refused or failed; credentials omitted.');process.exitCode=1;});

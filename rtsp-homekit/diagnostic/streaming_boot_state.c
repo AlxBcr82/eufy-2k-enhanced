@@ -16,7 +16,11 @@
 #endif
 #ifdef MULTI_PROFILE_HEADER
 #include MULTI_PROFILE_HEADER
+#ifdef PROFILE_COMPACT
+static unsigned profile_index;
+#else
 static const struct patch_word *profile_words=detail_words;
+#endif
 static unsigned profile_width=DETAIL_WIDTH,profile_height=DETAIL_HEIGHT,profile_rate=DETAIL_RATE;
 static unsigned profile_fps=25;
 #define PROFILE_WIDTH profile_width
@@ -38,10 +42,17 @@ static void select_profile(const char *path){
  int fps20=!strcmp(name,"streaming-boot-state-fps20")||!strcmp(name,"streaming-boot-state-balanced-fps20");
  balanced=balanced||!strcmp(name,"streaming-boot-state-balanced-fps20");
 #endif
- profile_words=balanced?balanced_words:detail_words;
  profile_fps=25;
+#ifdef PROFILE_COMPACT
+ profile_index=(unsigned)balanced;
+#ifdef PROFILE_HAS_FPS20
+ if(fps20){profile_index+=2;profile_fps=20;}
+#endif
+#else
+ profile_words=balanced?balanced_words:detail_words;
 #ifdef PROFILE_HAS_FPS20
  if(fps20){profile_words=profile20_select(profile_words);profile_fps=20;}
+#endif
 #endif
  profile_width=balanced?BALANCED_WIDTH:DETAIL_WIDTH;
  profile_height=balanced?BALANCED_HEIGHT:DETAIL_HEIGHT;
@@ -108,8 +119,17 @@ static int read_state(struct state *s) {
            (uint64_t)pool+(uint64_t)slots*0x188u>0x7ffff000u)return not_ready("snapshot-worker");
     }
 #endif
+#ifdef PROFILE_COMPACT
+    uint32_t hash=2166136261u;   /* FNV-1a over the words as stored */
+    for(unsigned i=0;i<NWORDS;i++){
+        if(word(profile_addresses[i],&v))return not_ready("profile-instructions");
+        for(int k=0;k<32;k+=8)hash=(hash^(v>>k&255))*16777619u;
+    }
+    if(hash!=profile_hashes[profile_index])return not_ready("profile-instructions");
+#else
     for(unsigned i=0;i<NWORDS;i++)
         if(word(profile_words[i].address,&v)||v!=profile_words[i].after)return not_ready("profile-instructions");
+#endif
     if(word(0x1176780,&v)||(v&255)!=1)return not_ready("homekit-state");
     if(word(0x1179b68,&v)||v!=1)return not_ready("indoor-camera-mode");
     if(word(0x1179bd8,&s->hal)||!pointer(s->hal))return not_ready("hal-object");
@@ -129,8 +149,10 @@ static int read_state(struct state *s) {
 }
 static int sensor_ready(const struct state *s) {return s->sensor_n==PROFILE_FPS&&s->sensor_d==1&&s->fs_n==PROFILE_FPS&&s->fs_d==1;}
 static int channel_ready(const struct state *s,int ch) {
-    return s->w[ch]==(ch?PROFILE_WIDTH:rtsp_width)&&s->h[ch]==(ch?PROFILE_HEIGHT:rtsp_height)&&s->rate[ch]==(ch?PROFILE_RATE:rtsp_rate)&&
-           s->fps[ch]==PROFILE_FPS&&s->quality[ch]==9&&s->cached_rate[ch]==(ch?PROFILE_RATE:1000u);
+    /* Channel 1's bitrate follows what Home asks for, up to the encoder's 2000 kbps; channel 0's is fixed. */
+    return s->w[ch]==(ch?PROFILE_WIDTH:rtsp_width)&&s->h[ch]==(ch?PROFILE_HEIGHT:rtsp_height)&&
+           s->fps[ch]==PROFILE_FPS&&s->quality[ch]==9&&
+           (ch?s->rate[1]-1u<2000u:s->rate[0]==rtsp_rate&&s->cached_rate[0]==1000u);
 }
 static int enqueue(uint32_t queue,unsigned type,unsigned ch) {
     struct {long type;uint32_t payload[9];} m={0,{0}};

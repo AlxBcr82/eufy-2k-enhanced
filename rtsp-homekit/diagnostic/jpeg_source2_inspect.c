@@ -80,12 +80,14 @@ static int module_base(long pid,uint32_t *base,const char *module){
  }bad|=ferror(f);fclose(f);return bad||bases!=1?-1:0;
 }
 static int route(uint32_t base,struct js_state *s,uint32_t *pool,uint32_t *slots){
+ /* The native JPEG worker exits after one failed grab and returns with the
+  * next request, so its flag may be 0; the completed pack is the proof. */
  uint32_t *fields=(uint32_t *)s,worker;
  if(!js_eq(&operations,base+JS_OFFSET_EUFY_JPEG_SOURCE2_INSTALLED,1))return -1;
  for(unsigned i=0;i<sizeof(*s)/4;i++)if(word(base+JS_OFFSET_EUFY_JPEG_SOURCE2_STATE+4*i,fields+i))return -1;
  if(s->phase!=JS_REGISTERED||s->error||s->registrations!=1||
     !js_graph(&operations,s,2)||!js_registered(&operations)||
-    word(0x1179bec,&worker)||worker!=1||word(JS_CHANNEL+0x230,slots)||
+    word(0x1179bec,&worker)||worker>1||word(JS_CHANNEL+0x230,slots)||
     word(JS_CHANNEL+0x244,pool)||!*slots||*slots>32||!js_ptr(*pool)||
     (uint64_t)*pool+*slots*0x188u>0x7ffff000u)return -1;
  static const uint32_t sites[]={0x629a7c,0x60ab84,0x60a9f4,0x60c994,0x629ee8};

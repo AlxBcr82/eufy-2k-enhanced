@@ -5,12 +5,14 @@ from common import Stop, require
 MODES=('off','rtsp','video')
 STATUS="""printf 'audio_capture_version='; cat /system/streaming-v1/audio-capture-version 2>/dev/null || echo absent
 printf 'policy_version='; cat /system/streaming-v1/capture-policy-version 2>/dev/null || echo absent
+printf 'retains_video='; if grep -qF 'rtsp|video) ;;' /system/streaming-v1/capture-policy.sh 2>/dev/null; then echo yes; else echo no; fi
 printf 'configured='; if test -f /data/eufy-streaming/capture-mode; then cat /data/eufy-streaming/capture-mode; else echo off; fi
 printf 'persistent_unconfirmed='; if test -e /data/eufy-streaming/capture-boot-pending || test -L /data/eufy-streaming/capture-boot-pending; then echo yes; else echo no; fi
 printf 'audio_conflict='; if test -e /tmp/eufy-streaming/audio-stream-mode || { test -e /data/eufy-streaming/recording-mode && test "$(cat /data/eufy-streaming/recording-mode)" != native; }; then echo yes; else echo no; fi
 printf 'version='; cat /system/streaming-v1/capture-version 2>/dev/null || echo absent
 printf 'pending='; if test -f /data/eufy-streaming/capture-next-boot; then cat /data/eufy-streaming/capture-next-boot; else echo off; fi
 printf 'running='; cat /tmp/eufy-streaming/capture-mode 2>/dev/null || echo off
+printf 'boot='; cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown
 printf 'boot_status='; cat /tmp/eufy-streaming/status 2>/dev/null || echo unknown
 printf 'capture_status='; cat /tmp/eufy-streaming/capture-status 2>/dev/null || echo none
 printf 'enabled='; if test -f /data/eufy-streaming/enabled && test ! -e /data/eufy-streaming/disabled; then echo yes; else echo no; fi
@@ -28,14 +30,16 @@ def status(target,ssh):
     pending=values.get('pending');running=values.get('running')
     require(pending in MODES and running in MODES,'Unrecognized timing state; inspect before changing it.')
     configured=values.get('configured','off')
-    require(configured in ('off','rtsp'),'Unrecognized persistent timing setting.')
+    require(configured in ('off','rtsp','video'),'Unrecognized persistent timing setting.')
     result={'combined_audio_timing_supported':values.get('audio_capture_version')=='1','audio_profile_conflict':values.get('audio_conflict','no')!='no','supported':values.get('version')=='2','pending_next_boot':pending,'running_mode':running,
             'runtime_verified':False,'correction_state':'off' if running=='off' else 'unknown',
             'boot_status':values.get('boot_status','unknown'),'last_attempt':values.get('capture_status','unknown'),
             'streaming_confirmed':values.get('enabled')=='yes' and values.get('unconfirmed')=='no' and values.get('boot_status')=='confirmed',
             'persistent_timing_available':values.get('policy_version')=='1',
+            # Whether this firmware's policy can keep the HomeKit-inclusive mode as its own saved value.
+            'video_retainable':values.get('retains_video')=='yes',
             'configured_mode':configured,'persistent_boot_unconfirmed':values.get('persistent_unconfirmed','no')=='yes',
-            'playback_verified':False}
+            'playback_verified':False,'boot':values.get('boot','unknown')}
     if running!='off':
         require(result['supported'],'A timing state exists without its matching firmware helpers.')
         text=ssh(target,"""name=streaming-launch
@@ -61,30 +65,39 @@ code=$?; test "$code" = 0 -o "$code" = 4 -o "$code" = 5
     return result
 
 
+# An older policy keeps RTSP timing only and refuses any other saved value at start-up.
+VIDEO_POLICY='''grep -qF 'rtsp|video) ;;' /system/streaming-v1/capture-policy.sh || { echo retains-rtsp-only; exit 0; }
+'''
 def persistent(target,action,ssh,before,apply):
-    desired='rtsp' if action=='persist' else 'off'
+    # What is kept is the trial that ran: RTSP and SD only, or with HomeKit video as well.
+    desired='off' if action!='persist' else before['running_mode'] if before['running_mode'] in ('rtsp','video') else 'rtsp'
     plan={'action':action,'configured_mode':desired,'camera_changes':False,
+          'applies_to':'off' if desired=='off' else 'RTSP, SD recording and HomeKit video' if desired=='video' else 'RTSP and SD recording',
           'effective':'next normal boot; current process unchanged','reboot_requested':False}
     if not apply:return plan
     require(before['persistent_timing_available'],'Install firmware with persistent timing support first.')
     if action=='persist':
-        require(before['streaming_confirmed'] and before['running_mode']=='rtsp' and
+        require(before['streaming_confirmed'] and before['running_mode'] in ('rtsp','video') and
                 before['runtime_verified'] and before['correction_state']=='anchored',
-                'First complete a healthy RTSP timing trial before retaining it.')
+                'First complete a healthy timing trial before retaining it.')
+        require(desired=='rtsp' or before['video_retainable'],
+                'This firmware can only retain RTSP timing, so the video trial would be refused at the next boot. Update the firmware first; nothing was saved.')
         require(before['pending_next_boot']=='off','Cancel the pending timing trial before retaining this mode.')
     require(ssh(target,'cat /userdata/user_info/ota_label')=='\x00'*4,'Native OTA is pending or unrecognized.')
     command='''set -eu
 state=/data/eufy-streaming
 test -d "$state" && test ! -L "$state"
 test "$(cat /system/streaming-v1/capture-policy-version)" = 1
-for name in capture-mode capture-boot-pending capture-next-boot; do
+'''+VIDEO_POLICY*(action=='persist' and before['running_mode']=='video')+'''for name in capture-mode capture-boot-pending capture-next-boot; do
  test ! -L "$state/$name"
  test ! -e "$state/$name" || test -f "$state/$name"
 done
 '''
     if action=='persist':
         command+='''test "$(cat /tmp/eufy-streaming/status)" = confirmed
-test "$(cat /tmp/eufy-streaming/capture-mode)" = rtsp
+# The trial that was verified: the same mode on the same boot, not whatever runs now.
+test "$(cat /tmp/eufy-streaming/capture-mode)" = '@RUNNING@'
+test "$(cat /proc/sys/kernel/random/boot_id)" = '@BOOT@'
 test ! -e "$state/boot-pending" && test ! -e "$state/trial" && test ! -e "$state/recording-boot-pending"
 test ! -e "$state/capture-next-boot"
 (cd /system/streaming-v1 && md5sum -c manifest.md5 >/dev/null)
@@ -98,7 +111,12 @@ mv "$file" "$state/capture-mode"
 rm -f "$state/capture-boot-pending" "$state/capture-next-boot"
 sync
 '''.replace('@MODE@',desired)
-    ssh(target,command)
+    if action=='persist':
+        import re
+        require(before['running_mode'] in ('rtsp','video') and re.fullmatch('[0-9a-f-]{36}',before.get('boot','')),'The verified timing trial has no readable boot; nothing was saved.')
+        command=command.replace('@RUNNING@',before['running_mode']).replace('@BOOT@',before['boot'])
+    require('retains-rtsp-only' not in (ssh(target,command) or ''),
+            'This firmware can only retain RTSP timing, so the video trial would be lost at the next boot. Update the firmware first; nothing was saved.')
     after=status(target,ssh)
     require(after['configured_mode']==desired and not after['persistent_boot_unconfirmed'] and after['pending_next_boot']=='off',
             'Persistent timing readback differs; inspect before rebooting.')

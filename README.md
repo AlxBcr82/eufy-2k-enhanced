@@ -18,6 +18,9 @@ On the camera:
 - **HomeKit Secure Video, RTSP and SD recording at the same time.** HomeKit
   live view and recording stay native, and RTSP and the SD card get a video
   encoder of their own.
+- **Live view in Home that opens at once and stays smooth.** A new viewer
+  gets the picture straight away, the stream no longer stalls on each key
+  frame, and Home can change the bitrate without the picture freezing.
 - **Two-way Talk in the Home app.** Eufy never offered it in HomeKit. Hold
   Talk and your voice comes out of the camera's speaker in under a second.
 - **Recordings you can get at.** Eufy encrypts what it writes to the SD card,

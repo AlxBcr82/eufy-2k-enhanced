@@ -55,6 +55,17 @@ def progress(label):
     try:yield
     finally:done.set();worker.join()
 
+SILENT_PEAK_DB = -70  # a quiet room peaks near -45 dB; a dead microphone near -84 dB
+
+def audio_level_problem(final):
+    """Why the checker's decoded microphone level fails, or None."""
+    peak = final.get('audio_peak_db')
+    if type(peak) not in (int, float):
+        return 'The microphone level was not measured, so sound is unverified. Run the check again; if this repeats, update FFmpeg.'
+    if peak < SILENT_PEAK_DB:
+        return (f'The microphone is silent (peak {peak:g} dB). Check that the camera microphone is not muted '
+                'or turned down in Apple Home and the Eufy app.')
+
 def require(ok, message):
     if not ok:
         raise Stop(message)

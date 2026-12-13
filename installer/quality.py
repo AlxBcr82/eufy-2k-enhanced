@@ -18,6 +18,7 @@ def status(target, ssh):
     text=ssh(target,"""set -eu
 printf 'version='; cat /system/streaming-v1/quality-version 2>/dev/null || echo absent
 printf 'configured='; cat /data/eufy-streaming/quality 2>/dev/null || echo default
+printf 'home_selects_bitrate='; if grep -qF 'rtsp|video) ;;' /system/streaming-v1/capture-policy.sh 2>/dev/null; then echo yes; else echo no; fi
 printf 'running='; cat /tmp/eufy-streaming/quality 2>/dev/null || echo legacy
 printf 'rtsp='; if test -e /data/eufy-streaming/rtsp-resolution; then dd if=/data/eufy-streaming/rtsp-resolution bs=16 count=1 2>/dev/null | sed -n 1p; else echo 1080p; fi
 printf 'rtsp_running='; if test -e /tmp/eufy-streaming/rtsp-resolution; then dd if=/tmp/eufy-streaming/rtsp-resolution bs=16 count=1 2>/dev/null | sed -n 1p; else echo 1080p; fi
@@ -58,6 +59,8 @@ else echo 25; fi
             'running_frame_rate':int(rate),'next_boot_frame_rate':next_rate,
             'temporary_frame_rate':rate!='25' and next_rate!=int(rate),'streaming_profile':tuning,
             'running_homekit_encoder':running_home,
+            # From v1.6 firmware Home's requested bitrate is followed, up to the encoder's 2000 kbps.
+            'homekit_bitrate':'requested' if values.get('home_selects_bitrate')=='yes' else 'fixed',
             'running_rtsp_sd_encoder':rtsp_encoder(values.get('rtsp_running','1080p'),int(rate)) if running_home else None,
             'running_scope':'Boot-selected profile targets, not measured hardware output or frame pacing.'}
 

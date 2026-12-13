@@ -221,7 +221,7 @@ mv "$file" "$state/recording-clips"
     return {**plan,'camera_changes':True,'saved_verified':True,'running_process_untouched':True}
 
 # The owned Home sender admits only a timed launch, so plain recording needs retained timing.
-TIMING_NEEDED="""if test -e /system/streaming-v1/home-sender-owned.so && test "$(cat /data/eufy-streaming/capture-mode 2>/dev/null || :)" != rtsp; then echo timing; else echo ok; fi"""
+TIMING_NEEDED="""if test -e /system/streaming-v1/home-sender-owned.so && case "$(cat /data/eufy-streaming/capture-mode 2>/dev/null || :)" in rtsp|video) false;; *) true;; esac; then echo timing; else echo ok; fi"""
 
 STOP_COMMAND="""set -eu
 if test ! -e /system/streaming-v1/recording-version; then

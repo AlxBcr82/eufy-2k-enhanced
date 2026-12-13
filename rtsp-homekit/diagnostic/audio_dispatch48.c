@@ -25,8 +25,10 @@ extern int snprintf(char *,unsigned,const char *,...);extern int open(const char
 extern long write(int,const void *,unsigned);extern int close(int);
 extern int homekit_negotiation_init(void);
 extern int nas_audio_clock_init(void);
+extern int mallopt(int,int);
 #include "audio_startup_trace.h"
 #include "homekit_talk.h"
+#include "instant_live.h"
 #include "rtsp_resolution.h"
 extern const struct talk_ops talk_camera_ops;
 #define WORD(a) (*(volatile uint32_t *)(uintptr_t)(a))
@@ -438,6 +440,12 @@ __attribute__((constructor)) void audio_dispatch48_init(void){
                   (uint32_t)(uintptr_t)talk_decode)!=TALK_INSTALLED)_exit(91);
   talk_report(&talk_stats);
  }
+ /* Keep freed heap and mid-size buffers mapped: the stock 256 KiB limits cost
+    about 2,500 page faults a second in the motion and group threads. */
+ if(measure_clock&&(!mallopt(-1,4<<20)||!mallopt(-3,1<<20)))_exit(91);
+ /* Optional: a refusal leaves the vendor key-frame wait in place. */
+ const char *instant=getenv("EUFY_INSTANT_LIVE");
+ if(instant&&measure_clock&&!strcmp(instant,"v1")&&ilv_install(ILV_AT_START)==-2)_exit(92);
  const char *resolution=getenv("EUFY_RTSP_RESOLUTION");
  if(resolution){
   /* "2k-" and four digits of kbps; anything else is refused. */

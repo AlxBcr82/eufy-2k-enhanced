@@ -19,6 +19,60 @@ def binding(state):
     s=session(state);n=load(state/'network.json')
     return hashlib.sha256(json.dumps({'serial':s['station_sn'],'network':n},sort_keys=True).encode()).hexdigest()
 
+def ssh_port_state(camera):
+    """open, refused, or unknown: a timeout or routing failure proves nothing about the camera."""
+    import socket
+    try:
+        with socket.create_connection((camera,2222),timeout=4):return 'open'
+    except ConnectionRefusedError:return 'refused'
+    except OSError:return 'unknown'
+
+def camera_answers(camera):
+    import subprocess
+    return subprocess.run(['ping','-c','1','-t','2',camera],capture_output=True).returncode==0
+
+ABANDON_WAIT=900
+def set_aside_attempt(state):
+    """Set aside an attempt whose app image never reached the camera; sends the camera nothing.
+
+    The vendor updater flashes only after every file has downloaded and passed
+    its MD5, so an undelivered app image means nothing was written."""
+    attempt=load(state/'install-attempt.json') if (state/'install-attempt.json').exists() else {}
+    require(load(state/'state.json').get('phase')=='firmware_dispatch_pending' and attempt.get('outcome')=='not_yet_verified'
+            and attempt.get('binding')==binding(state),
+            'Only an attempt that stopped during the transfer can be set aside. Use verify.')
+    events=load(state/'install-events.json') if (state/'install-events.json').exists() else None
+    require(isinstance(events,list) and 0<len(events)<100 and all(isinstance(e,dict) for e in events),
+            'The transfer log is missing or incomplete, so it cannot show what was sent. Use verify.')
+    image=attempt.get('image_sha256')
+    require(isinstance(image,str) and len(image)==64 and
+            not any(e.get('event')=='payload_sent' and e.get('sha256')==image for e in events),
+            'The firmware image was sent to the camera. Keep power connected and use verify; nothing is sent again.')
+    # Not being recorded as sent is not enough: every start of the image must have a recorded failure.
+    # Only a journal started for this attempt can show it; older logs name neither the payload nor the request.
+    # In such a journal, no send of the image at all means no response for it ever started.
+    require(isinstance(attempt.get('id'),str) and events[0].get('event')=='attempt' and events[0].get('id')==attempt['id'],
+            'The transfer log does not belong to this attempt, or predates the send journal, so it cannot show whether the image arrived. Use verify; nothing is sent again.')
+    started=sum(e.get('event')=='payload_sending' and e.get('sha256')==image for e in events)
+    failed=sum(e.get('event')=='transfer_interrupted' and e.get('sha256')==image for e in events)
+    require(started==failed,'The transfer log does not show that the firmware image failed to arrive. Keep power connected and use verify; nothing is sent again.')
+    require(time.time()-attempt.get('time',time.time())>=ABANDON_WAIT,
+            'Wait 15 minutes after the attempt before setting it aside; the camera may still be working.')
+    camera=load(state/'network.json')['camera_ip']
+    require(camera_answers(camera),'The camera does not answer on the network. Keep power connected and try again when it is back.')
+    port=ssh_port_state(camera)
+    require(port!='open','The camera answers on the installer SSH port, so the firmware may be installed. Use verify.')
+    require(port=='refused','The installer SSH port could not be checked (no answer, not a refusal), so the camera\'s firmware is unknown. Use verify.')
+    n=len(list(state.glob('install-attempt-set-aside-*.json')))+1
+    save(state/('install-attempt-set-aside-'+str(n)+'.json'),
+         {**attempt,'outcome':'not_installed_image_never_delivered','set_aside':time.time(),'events':events})
+    save(state/'install-set-aside.json',{'time':time.time(),'count':n})
+    for name in ('probe.json','install-attempt.json'):(state/name).unlink(missing_ok=True)
+    save(state/'state.json',{'schema':1,'phase':'created'})
+    from guide import say
+    say('Earlier attempt set aside: its firmware image never reached the camera. A fresh no-firmware probe is required before installing.',
+        '✓ The firmware never reached the camera, so nothing was installed. Starting the install again.')
+
 def configured(state):
     s=session(state);n=load(state/'network.json')
     ipv4(n['camera_ip']);ipv4(n['host_ip'])
@@ -328,6 +382,10 @@ def transfer(state,install):
     if install:
         require(not (state/'install-attempt.json').exists(),'An update was already attempted. Verify its outcome; never blindly replay it.')
         probe=load(state/'probe.json');require(probe['binding']==binding(state) and probe['time']>time.time()-3600,'Run a fresh no-firmware probe for this exact target/configuration.')
+        if (state/'install-set-aside.json').exists():
+            # The probe ties this address to the camera; a closed SSH port there means stock firmware.
+            require(probe['time']>load(state/'install-set-aside.json')['time'] and ssh_port_state(n['camera_ip'])=='refused',
+                    'An earlier attempt was set aside, and the camera does not refuse the installer SSH port or was not probed since. Use verify.')
         build=load(state/'build.json')
         from build_sources import current
         if s.get('recovery_base') == '2.3.2.4' and s.get('firmware') == '2.3.2.6':
@@ -344,10 +402,12 @@ def transfer(state,install):
         require(build['target_id_sha256']==hashlib.sha256(s['station_sn'].encode()).hexdigest() and build['server_url']==n['server_url'] and build['restore_domain']==s['cloud_domain'],'Image was built for another target or network configuration.')
         require(build['reproducible'] and build['reextraction_verified'] and not build['profile_enabled_by_default'],'Unvalidated image.')
         metadata,files=package(build,n,source_version=s['firmware'])
-    events=[]
+    events=[];journal=threading.Lock()
     def event(name,**fields):
-        events.append({'event':name,'time':time.time(),**fields})
-        save(state/('install-events.json' if install else 'probe-events.json'),events[-100:])
+        # The HTTP threads and the result poll both write here; append and save as one step.
+        with journal:
+            events.append({'event':name,'time':time.time(),**fields})
+            save(state/('install-events.json' if install else 'probe-events.json'),events[-100:])
         from display import transfer_progress
         message=transfer_progress(name,fields)
         if message:print(message,flush=True)
@@ -369,7 +429,9 @@ def transfer(state,install):
         else:
             probe_ble=ProbeBluetooth(state);probe_ble.redirect()
         if install:
-            save(state/'install-attempt.json',{'binding':binding(state),'time':time.time(),'image_sha256':build['sha256'],'outcome':'not_yet_verified'})
+            # Start this attempt's own journal first: an earlier attempt's log must never speak for this one.
+            attempt_id=os.urandom(8).hex();event('attempt',id=attempt_id)
+            save(state/'install-attempt.json',{'binding':binding(state),'time':time.time(),'image_sha256':build['sha256'],'outcome':'not_yet_verified','id':attempt_id})
             save(state/'state.json',{'schema':1,'phase':'firmware_dispatch_pending'})
         dispatch_attempted=True;client.send()
         deadline=time.monotonic()+(600 if install else 75)
@@ -436,6 +498,9 @@ def dispatch(a,state):
         print('Select the UUID whose Cam_xxxx name matches this camera Bluetooth MAC; never choose by signal strength alone.')
         return
     if a.command=='verify':device.verify(state);return
+    if a.command=='set-aside-attempt':
+        require(a.execute,'Add --execute to set the attempt aside; the camera is sent nothing.')
+        set_aside_attempt(state);return
     if a.command=='rtsp':device.rtsp_check(state);return
     if not a.execute:
         print(json.dumps({'stage':a.command,'execute':False,'camera_changes':False,'next':'Add --execute only when ready for this stage.'}));return

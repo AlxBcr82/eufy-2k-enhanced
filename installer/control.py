@@ -178,6 +178,31 @@ printf 'clock_tracking='; if test -S /tmp/eufy-clock/chronyd.sock; then /bin/bus
             'time_source_verified':False,'cold_boot_timekeeping_verified':False,
             'local_time_service':service_status(values,epoch)}
 
+def clock_set(target,apply=False,journal=None):
+    """Set the camera's system time from this computer, in UTC, leaving its timezone alone, then measure again.
+    A one-off correction: it says nothing about the camera keeping time by itself."""
+    boot=ssh(target,'cat /proc/sys/kernel/random/boot_id').strip()
+    require(re.fullmatch(r'[0-9a-f-]{36}',boot),'Invalid camera boot identity.')
+    before=clock_status(target)
+    plan={'action':'set','camera_changes':False,'boot':boot,'before_offset_seconds':before['offset_from_host_seconds'],
+          'timezone_changed':False,'persistent_timekeeping_verified':False}
+    if not apply:return plan
+    # The timezone setting itself, not its abbreviation: that changes with the date across a DST boundary.
+    read_zone="if test -f /etc/TZ; then cat /etc/TZ; else echo unset; fi"
+    zone=ssh(target,read_zone).strip()
+    # Written down before the clock is touched: if the reply is lost, the attempt to set it is still on record.
+    if journal:journal({**plan,'outcome':'requested','timezone':zone,'time':time.time()})
+    stamp=time.strftime('%Y-%m-%d %H:%M:%S',time.gmtime(time.time()+0.5))
+    # Guarded by the boot it was recorded against: a camera that restarted in between is not touched.
+    ssh(target,'test "$(cat /proc/sys/kernel/random/boot_id)" = '+boot+" && date -u -s '"+stamp+"' >/dev/null")
+    after=clock_status(target)
+    require(ssh(target,'cat /proc/sys/kernel/random/boot_id').strip()==boot,'Camera rebooted while its clock was being set; check it again.')
+    require(ssh(target,read_zone).strip()==zone,'The camera timezone changed while its clock was being set; inspect it.')
+    require(after['within_five_seconds_of_host'],'The camera clock is still not within 5 s of this computer after setting it.')
+    result={**plan,'camera_changes':True,'outcome':'verified','after_offset_seconds':after['offset_from_host_seconds'],'timezone':zone,'time':time.time()}
+    if journal:journal(result)
+    return result
+
 def reboot(target,apply=False):
     from rtsp_config import LOCK
     before=ssh(target,'cat /proc/sys/kernel/random/boot_id').strip()
@@ -357,6 +382,13 @@ def dispatch(a):
             if getattr(a,'action','status') in ('configure','disable'):
                 from timekeeping import configure
                 return configure(t,a.action,a.server,a.seconds,a.apply,ssh)
+            if getattr(a,'action','status')=='set':
+                # A correction made while an update waits on this boot's clock stays with that update.
+                from root_update import record_clock_correction
+                recorded=[]
+                result=clock_set(t,getattr(a,'apply',False),journal=lambda entry:recorded.append(record_clock_correction(root,a.camera,entry)))
+                result['recorded_with_update']=bool(recorded) and all(recorded)
+                return result
             return clock_status(t)
         if a.command=='rtsp':
             action=getattr(a,'action','status')

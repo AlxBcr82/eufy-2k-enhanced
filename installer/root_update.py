@@ -63,6 +63,18 @@ def start_local_executor(target):
 ''')
 
 
+# Stock streaming after a recorded start-up refusal, with nothing left to refuse the next boot.
+FALLBACK_STATUSES=('persistent-tuning-fallback','previous-unconfirmed-boot','launcher-refused-stock-fallback','prepare-refused-stock-fallback')
+FALLBACK_STARTUP='''test "$(cat /proc/sys/kernel/random/boot_id)" = BOOT
+case "$(cat /tmp/eufy-streaming/status)" in '''+'|'.join(FALLBACK_STATUSES)+''') ;; *) exit 1;; esac
+test -f /data/eufy-streaming/boot-failed
+test ! -L /data/eufy-streaming/boot-failed
+for marker in boot-pending tuning-boot-pending recording-boot-pending capture-boot-pending; do
+ test ! -e "/data/eufy-streaming/$marker"
+ test ! -L "/data/eufy-streaming/$marker"
+done
+'''
+
 def preflight(target,state):
     control.identity(target)
     require(remote(target,'cat /userdata/user_info/ota_label',binary=True)==bytes(4),'Native update pending or unknown.')
@@ -72,8 +84,9 @@ def preflight(target,state):
     device.partitions(remote(target,'cat /proc/mtd'))
     require(hashlib.sha256(remote(target,'cat /system/bin/upgrade',binary=True)).hexdigest()==UPGRADE_SHA,
             'Native updater differs from the reviewed binary.')
-    remote(target,'''set -eu
-test "$(cat /tmp/eufy-streaming/status)" = confirmed
+    fallback=load(state/'root-update.json').get('from_fallback_boot') if (state/'root-update.json').exists() else None
+    require(fallback is None or re.fullmatch('[0-9a-f-]{36}',fallback),'Invalid recorded fallback boot.')
+    remote(target,'set -eu\n'+(FALLBACK_STARTUP.replace('BOOT',fallback) if fallback else 'test "$(cat /tmp/eufy-streaming/status)" = confirmed\n')+'''
 test ! -e /data/eufy-streaming/boot-pending
 test ! -e /data/eufy-streaming/trial
 test ! -L /data/eufy-control/updater-disabled
@@ -323,8 +336,40 @@ def dispatch(target,state,record,before_trigger=None):
         raise
     finally:signal.signal(signal.SIGINT,old_handler)
 
+CLOCK_LIMIT=5;CLOCK_WAIT=180
+def clock_offset(target,boot):
+    """The interval (low, high) that camera time minus this Mac's lies in, bounded by the round trip,
+    or None when this Mac's own clock stepped during the reading. The reading must come from this boot."""
+    before=time.time();start=time.monotonic()
+    answer=remote(target,'cat /proc/sys/kernel/random/boot_id; date +%s').split()
+    elapsed=time.monotonic()-start;after=time.time()
+    require(len(answer)==2 and answer[1].isdecimal(),'The camera clock could not be read.')
+    require(answer[0]==boot,'Camera boot changed while its clock was being checked. Inspect startup, then resume with --inspected-boot '+answer[0][:8]+'; no update or reboot was repeated.')
+    if abs(after-before-elapsed)>=1:return None
+    # The camera reports whole seconds, read somewhere inside the round trip.
+    return int(answer[1])-after,int(answer[1])+1-before
+
+def record_clock_correction(root,camera,result):
+    """Keep a manual clock correction with the update that is waiting on that boot's clock."""
+    index=Path(root)/'updates'/(control.alias(camera)+'.json')
+    if not index.exists():return False
+    state=Path(load(index).get('state',''));path=state/'root-update-attempt.json'
+    if not path.exists():return False
+    with lock(state):
+        attempt=load(path)
+        if attempt.get('phase')!='trigger-dispatching' or attempt.get('observed_boot')!=result['boot']:return False
+        # Two entries per correction: the request, written before the clock is touched, then its verified result.
+        attempt.setdefault('clock_corrections',[]).append({k:result[k] for k in ('boot','outcome','before_offset_seconds','after_offset_seconds','timezone','time') if k in result})
+        save(path,attempt)
+    return True
+
+STARTUP_ADVICE=('Inspect the start-up before retrying; no update is repeated. If RTSP was switched off, save it again with '
+                'rtsp CAMERA enable --apply, restart the camera normally (reboot CAMERA --apply), then resume with update CAMERA --inspected-boot BOOT, '
+                'which reads and records the new boot\'s clock before any other check (clock CAMERA shows it; clock CAMERA set --apply corrects it once). If this image cannot start, see update --supersede-failed in the installer reference.')
+
 def verify(target,state,inspected=None):
     attempt=load(state/'root-update-attempt.json')
+    require(not attempt.get('stock'),'This is a stock restore, not an update. Finish checking it with uninstall; nothing is sent again.')
     require(attempt['phase']=='trigger-dispatching','No verified dispatch checkpoint. Inspect the saved attempt; no automatic replay.')
     require(inspected is None or 'observed_boot' in attempt,'--inspected-boot applies only after the update reboot was confirmed.')
     def checkpoint(stage):
@@ -354,22 +399,93 @@ def verify(target,state,inspected=None):
         # Persist before health/readbacks so a lost network cannot accept a
         # subsequent fallback boot as the originally observed successful boot.
         save(state/'root-update-attempt.json',attempt)
+    checkpoint('checking-clock')
+    # The camera sets its clock some tens of seconds into a boot; allow for that before judging it.
+    deadline=time.monotonic()+CLOCK_WAIT
+    reading=None
+    while True:
+        sample=clock_offset(target,boot)
+        if sample is not None:reading=sample
+        # The whole interval must be inside the limit: a slow round trip proves nothing and is read again.
+        if (sample is not None and -CLOCK_LIMIT<=sample[0]<=sample[1]<=CLOCK_LIMIT) or time.monotonic()>=deadline:break
+        time.sleep(5)
+    require(reading is not None,'This Mac\'s clock kept changing while the camera clock was read. Resume with update CAMERA; no update is repeated.')
+    low,high=reading;passed=-CLOCK_LIMIT<=low<=high<=CLOCK_LIMIT
+    # Every reading stays with the update: a failed one is not replaced by the pass after a correction.
+    attempt.setdefault('clock_checks',[]).append({'boot':boot,'offset_seconds':[round(low,3),round(high,3)],'passed':passed,'time':time.time()})
+    save(state/'root-update-attempt.json',attempt)
+    require(passed,'The camera clock is between '+str(round(low,1))+' and '+str(round(high,1))+' s from this Mac on the new boot. '
+            'clock CAMERA shows the offset and whether the camera is syncing. If it does not sync by itself, set it once with '
+            'clock CAMERA set --apply (the timezone is kept; the correction is recorded with this update), then resume with update CAMERA; '
+            'no update is repeated.')
     checkpoint('checking-startup')
-    print('Camera rebooted. Checking streaming startup…',flush=True)
+    print('Camera rebooted (clock within '+str(max(1,round(max(abs(low),abs(high)))))+' s of this Mac). Checking streaming startup…',flush=True)
     # Full partition readback competes with the boot-time frame-rate sample.
     # Let normal startup finish first; still require readback plus final health
     # before recording success. This is not a substitute for image verification.
-    device.health(state,'confirmed',expected_boot=boot)
+    device.health(state,'confirmed',expected_boot=boot,advice=STARTUP_ADVICE)
     checkpoint('reading-firmware')
     result=device.verify(state,backups=False)
     require(result['boot_id']==boot,'Camera boot changed during firmware readback; inspect the saved update.')
     checkpoint('checking-final-health')
-    device.health(state,'confirmed',expected_boot=boot)
+    device.health(state,'confirmed',expected_boot=boot,advice=STARTUP_ADVICE)
     if attempt.get('updater_disabled_before'):
         checkpoint('checking-updater-block')
         require(executor_policy(target),'Persistent updater block was lost after the update.')
     attempt['phase']='verified';attempt['verification_stage']='complete';attempt['boot_after']=result['boot_id'];save(state/'root-update-attempt.json',attempt)
     print('Update verified. Existing SSH identity and streaming settings retained. No SYNC or cloud login used.',flush=True)
+
+SUPERSEDE_LATCH='''set -eu
+status=$(cat /tmp/eufy-boot-retry/status)
+case "$status" in latched-refused|latched-crash) ;; *) exit 1;; esac
+# The saved profile's marker for that boot: it ties the refusal to now, and profile retry can clear it.
+path=/data/eufy-streaming/tuning-boot-pending
+test -f "$path"
+test ! -L "$path"
+test "$(cat "$path")" = BOOT
+if test "$status" = latched-crash; then
+ # The camera re-arms a crash latch by itself, twice, while it has a saved profile.
+ # Only a latch it cannot or can no longer re-arm is final.
+ test "$(sed -n 2p /data/eufy-streaming/boot-failed)" = startup-crash-recovery
+ if test -f /data/eufy-streaming/tuning-profile && test ! -L /data/eufy-streaming/tuning-profile; then
+  test "$(cat /data/eufy-streaming/boot-rearmed 2>/dev/null)" = 2
+ fi
+fi
+echo latched
+'''
+
+def supersede(target,state,inspected):
+    """Close an attempt whose installed image can never pass start-up. The record is kept."""
+    path=state/'root-update-attempt.json'
+    require(path.exists(),'No update attempt is recorded; nothing to supersede.')
+    attempt=load(path)
+    require(attempt.get('phase')=='trigger-dispatching' and 'observed_boot' in attempt and not attempt.get('stock'),
+            'Only a dispatched update whose reboot was confirmed can be superseded.')
+    current=device.identity(state)
+    require(re.fullmatch(r'[0-9a-f]{8}[0-9a-f-]{0,28}',inspected) and current.startswith(inspected),
+            'The camera is not on the inspected boot. Nothing was changed.')
+    def read(command):
+        try:return remote(target,command)
+        except Stop:return ''
+    status=read('cat /tmp/eufy-streaming/status').strip()
+    require(status in FALLBACK_STATUSES,'The camera is not in a recorded start-up fallback; resume the update to verify it.')
+    refused=read('test -f /data/eufy-streaming/boot-failed && test ! -L /data/eufy-streaming/boot-failed && cat /data/eufy-streaming/boot-failed').split()
+    require(refused and re.fullmatch('[0-9a-f-]{36}',refused[0]) and refused[0] not in (current,attempt.get('boot_before')),
+            'No refused start-up is recorded on the camera.')
+    # boot-failed outlives its refusal. The latch and a pending marker that names the same boot tie it to now.
+    require(read(SUPERSEDE_LATCH.replace('BOOT',refused[0])).strip()=='latched',
+            'The recorded refusal is not what holds this camera in fallback; start-up may recover without a new image.')
+    # The dispatched image is what is installed: a start-up failure, not a partial write.
+    result=device.verify(state,backups=False)
+    require(result['boot_id']==current and result['image_sha256']==attempt['image_sha256'],'Installed firmware is not the dispatched image.')
+    shutil.copyfile(path,state/'root-update-attempt.before-supersede.json');(state/'root-update-attempt.before-supersede.json').chmod(0o600)
+    # The fallback boot's own clock reading goes with the evidence; an earlier boot's says nothing about it.
+    sample=clock_offset(target,current)
+    attempt.update(phase='superseded',superseded={'time':time.time(),'boot':current,'status':status,'refused_boot':refused[0],
+                                                    'clock_offset_seconds':[round(sample[0],3),round(sample[1],3)] if sample else None})
+    save(path,attempt)
+    print('Recorded: the installed image did not start and the camera fell back. The attempt is kept as superseded.\n'
+          'Clear the refused start-up (profile '+load(state/'root-update.json').get('camera','CAMERA')+' retry --apply), then update with --from-fallback '+current[:8]+'.',flush=True)
 
 def refresh_onvif(target,camera):
     # A firmware update leaves the optional package in /data as it was.
@@ -400,14 +516,20 @@ def select_state(root,target,args):
     if explicit:
         state=private_dir(explicit)
         if previous and previous!=state and (previous/'root-update-attempt.json').exists():
-            require(load(previous/'root-update-attempt.json').get('phase')=='verified',
+            require(load(previous/'root-update-attempt.json').get('phase') in RESOLVED,
                     'Another update attempt is unresolved. Run update '+args.camera+' without --state to verify it first.')
     elif previous:
         state=previous
         attempt=load(state/'root-update-attempt.json') if (state/'root-update-attempt.json').exists() else None
-        if attempt and attempt.get('phase')=='verified':
+        if attempt and attempt.get('phase')=='stock-network-confirmed':
+            # The camera was restored to stock and installed again since.
+            state=create(target,args.camera,getattr(args,'installation_state',None))
+        elif attempt and attempt.get('phase')=='superseded' and getattr(args,'supersede_failed',None) is None and getattr(args,'inspected_boot',None) is None:
+            state=create(target,args.camera,getattr(args,'installation_state',None))
+        elif attempt and attempt.get('phase')=='verified':
             from build_sources import current
-            if not current(load(state/'build.json')):
+            # An update from a fallback boot is new work even when the sources have not changed.
+            if getattr(args,'from_fallback',None) is not None or not current(load(state/'build.json')):
                 state=create(target,args.camera,getattr(args,'installation_state',None))
     else:
         state=create(target,args.camera,getattr(args,'installation_state',None))
@@ -432,7 +554,16 @@ def run(args):
             require(record['identity_sha256']==target['identity_sha256'],'Update session belongs to another camera.')
             require(sha(Path(target['key']))==sha(state/'ssh_key'),'Update session SSH key differs from the enrolled camera key.')
             inspected=getattr(args,'inspected_boot',None)
+            failed=getattr(args,'supersede_failed',None);fallback=getattr(args,'from_fallback',None)
+            require(sum(x is not None for x in (inspected,failed,fallback))<=1,'Use one of --inspected-boot, --supersede-failed and --from-fallback.')
+            if (state/'root-update-attempt.json').exists() and load(state/'root-update-attempt.json').get('phase')=='superseded':
+                raise Stop('This update was superseded; its record is kept. Start the next one with update '+args.camera+' and no --state.')
+            if failed is not None:
+                require(not args.prepare_only,'--supersede-failed inspects the camera; it does not combine with --prepare-only.')
+                supersede(target,state,failed);return
             pending=(state/'root-update-attempt.json').exists() and load(state/'root-update-attempt.json')['phase']!='verified'
+            require(fallback is None or not (pending or args.prepare_only),
+                    '--from-fallback starts a new update; resolve or supersede the recorded attempt first.')
             require(inspected is None or (pending and not args.prepare_only),
                     '--inspected-boot only resumes the verification of a dispatched update; nothing was built or sent.')
             if (state/'root-update-attempt.json').exists():
@@ -467,6 +598,12 @@ def run(args):
                 from prompts import confirm_camera
                 print('Keep power and the SD card connected until the update finishes.',flush=True)
                 require(confirm_camera('Update',s,args.camera),'Update cancelled before dispatch.')
+                if fallback is not None:
+                    boot=device.identity(state)
+                    require(re.fullmatch(r'[0-9a-f]{8}[0-9a-f-]{0,28}',fallback) and boot.startswith(fallback),
+                            'The camera is not on the inspected fallback boot. Nothing was changed.')
+                    record['from_fallback_boot']=boot;save(state/'root-update.json',record)
+                elif record.pop('from_fallback_boot',None):save(state/'root-update.json',record)
                 if record.get('phase')=='prepared' and record.get('image_sha256')==b['sha256'] and preflight(target,state)==record.get('boot'):
                     print('Reusing staged payloads; final direct-read checks will run before dispatch.',flush=True)
                 else:record=stage(target,state,record)
@@ -498,6 +635,13 @@ def tcp_state(host,port):
     except ConnectionRefusedError:return 'refused'
     except OSError:return 'silent'
 
+def lan_mac(host):
+    """The hardware address this Mac currently has for an IPv4 neighbour, or None."""
+    import subprocess
+    out=subprocess.run(['arp','-n',host],capture_output=True,text=True).stdout
+    found=re.search(r'\bat ([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})\b',out)
+    return ':'.join(part.zfill(2) for part in found.group(1).lower().split(':')) if found else None
+
 def pings(host):
     import subprocess
     return subprocess.run(['ping','-c','1','-t','3',host],capture_output=True).returncode==0
@@ -505,7 +649,12 @@ def pings(host):
 def verify_stock(target,state,seconds=900,settle=60,probe=None,alive=None,clock=time.time,sleep=time.sleep):
     """Stock firmware has no SSH. Wait for our SSH to go away in the reboot, then for the camera to
     answer pings with our SSH port closed for a full minute."""
-    probe=probe or (lambda:tcp_state(target['host'],target['port']));alive=alive or (lambda:pings(target['host']))
+    # The address alone is not the camera: DHCP can hand it to something else. Its hardware address is.
+    mac=load(state/'stock-restore.json').get('mac') if (state/'stock-restore.json').exists() else None
+    require(alive is not None or (isinstance(mac,str) and re.fullmatch('[0-9a-f]{2}(:[0-9a-f]{2}){5}',mac)),
+            'The camera\'s hardware address was not recorded or is unreadable, so the restore stays unconfirmed. Confirm the camera in the Eufy app.')
+    probe=probe or (lambda:tcp_state(target['host'],target['port']))
+    alive=alive or (lambda:pings(target['host']) and lan_mac(target['host'])==mac)
     attempt=load(state/'root-update-attempt.json')
     require(attempt.get('stock') is True and attempt['phase']=='trigger-dispatching','No stock dispatch to check.')
     went_away=False;closed_since=None;end=clock()+seconds
@@ -516,24 +665,56 @@ def verify_stock(target,state,seconds=900,settle=60,probe=None,alive=None,clock=
             closed_since=None
         else:
             went_away=True
-            if alive():
+            # Only a refusal shows that nothing listens there; no answer at all proves nothing.
+            if port=='refused' and alive():
                 closed_since=closed_since or clock()
                 if clock()-closed_since>=settle:
                     attempt.update(phase='stock-network-confirmed',checked=clock());save(state/'root-update-attempt.json',attempt)
                     return
             else:closed_since=None
         sleep(5)
-    raise Stop('The camera has not come back on the network with its SSH port closed. Leave power connected and check the Eufy app.')
+    raise Stop('The camera has not come back on the network refusing our SSH port. Leave power connected and check the Eufy app; the restore stays unconfirmed.')
+
+# Attempts that need no further verification before other work starts.
+RESOLVED=('verified','superseded','stock-network-confirmed')
 
 def uninstall(args):
     root=control.directory(args.config_dir)
     with lock(root):
-        target=control.target_load(root,args.camera)
+        # Stock firmware has no SSH, so a dispatched restore is found from local records alone.
+        enrolled=root/(control.alias(args.camera)+'.json')
+        require(enrolled.exists(),'Camera is not enrolled. Run eufyctl enroll with its existing SSH key and trusted known_hosts file.')
+        target=load(enrolled);require(target.get('schema')==1,'Unsupported saved camera schema.')
         indexes=control.directory(root/'updates');index=indexes/(control.alias(args.camera)+'.json')
+        pending=False
         if index.exists():
-            saved=private_dir(Path(load(index)['state']))
+            entry=load(index);folder=Path(entry.get('state',''))
+            if (folder/'root-update-attempt.json').exists():
+                earlier=load(folder/'root-update-attempt.json')
+                pending=earlier.get('stock') is True and earlier.get('phase')=='trigger-dispatching'
+        # Only a new restore needs the camera's SSH identity.
+        if not pending:target=control.target_load(root,args.camera)
+        if index.exists():
+            entry=load(index);saved=private_dir(Path(entry['state']))
             if (saved/'root-update-attempt.json').exists():
-                require(load(saved/'root-update-attempt.json').get('phase')=='verified',
+                earlier=load(saved/'root-update-attempt.json')
+                if earlier.get('stock') and earlier.get('phase')=='trigger-dispatching':
+                    # One camera's network state must never resolve another camera's dispatch.
+                    require(entry.get('identity_sha256')==target['identity_sha256'] and
+                            load(saved/'root-update.json').get('identity_sha256')==target['identity_sha256'],
+                            'The recorded stock restore belongs to a different camera. Inspect '+str(saved)+'; nothing was checked or changed.')
+                    require(not args.prepare_only,'A stock restore is dispatched and unconfirmed. Finish checking it with uninstall '+args.camera+
+                            ' before preparing another; the camera was not contacted.')
+                    # Dispatched and never confirmed: finish checking it. Nothing is staged or sent again.
+                    print('A stock restore was already dispatched. Checking the camera; nothing is sent again.',flush=True)
+                    require((saved/'stock-restore.json').exists() and isinstance(load(saved/'stock-restore.json').get('mac'),str),
+                            'This restore did not record the camera\'s hardware address, so the device at its address cannot be identified. '
+                            'Confirm it in the Eufy app and reconcile '+str(saved)+' by hand; nothing was checked or changed.')
+                    with lock(saved):verify_stock(target,saved)
+                    print('The camera is on the network without our SSH: it runs Eufy\'s stock firmware.',flush=True);return
+                require(not (earlier.get('stock') and earlier.get('phase') not in RESOLVED),
+                        'A stock restore stopped before its dispatch was recorded. Inspect '+str(saved)+' and the camera in the Eufy app; nothing is sent again.')
+                require(earlier.get('phase') in RESOLVED,
                         'An update attempt is unresolved. Run update '+args.camera+' to verify it first.')
         state=create(target,args.camera,getattr(args,'installation_state',None))
         print('Private uninstall session: '+str(state),flush=True)
@@ -548,7 +729,21 @@ def uninstall(args):
             from prompts import confirm_camera
             print('This removes the custom firmware and its SSH access. Keep power and the SD card connected.',flush=True)
             require(confirm_camera('Restore stock firmware on',s,args.camera),'Cancelled before anything was staged.')
-            record=stage(target,state,load(state/'root-update.json'),payload=stock)
+            record=load(state/'root-update.json');fallback=getattr(args,'from_fallback',None)
+            if fallback is not None:
+                boot=device.identity(state)
+                require(re.fullmatch(r'[0-9a-f]{8}[0-9a-f-]{0,28}',fallback) and boot.startswith(fallback),
+                        'The camera is not on the inspected fallback boot. Nothing was changed.')
+                record['from_fallback_boot']=boot;save(state/'root-update.json',record)
+            mac=remote(target,'cat /sys/class/net/wlan0/address').strip().lower()
+            require(re.fullmatch('[0-9a-f]{2}(:[0-9a-f]{2}){5}',mac),'The camera\'s hardware address could not be read; nothing was staged.')
+            # Stock has no SSH: afterwards only this Mac's own view of that address can identify the camera.
+            require(lan_mac(target['host'])==mac,'This Mac cannot see the camera\'s hardware address (a routed network hides it), so a restore could not be confirmed afterwards. '
+                    'Run uninstall from the camera\'s own network segment; nothing was staged.')
+            save(state/'stock-restore.json',{'mac':mac})
+            record=stage(target,state,record,payload=stock)
+            # From here the restore is this camera's outstanding attempt: a second one must find it.
+            save(index,{'schema':1,'identity_sha256':target['identity_sha256'],'state':str(state)})
             dispatch(target,state,record,before_trigger=lambda:remote(target,'rm -rf '+' '.join(STOCK_REMOVES)+'; sync'))
             print('Waiting for the camera to restart on stock firmware…',flush=True)
             verify_stock(target,state)

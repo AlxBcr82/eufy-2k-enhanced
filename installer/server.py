@@ -97,20 +97,24 @@ class Handler(BaseHTTPRequestHandler):
             if s.matched.is_set():status,body,kind=200,s.files[self.path],'payload'
         self.send_body(status,body,kind)
     def send_body(self,status,body,kind):
+        # Journal the intent first: a send whose outcome was never recorded stays uncertain.
+        sending=kind=='payload' and self.command=='GET'
+        digest=hashlib.sha256(body).hexdigest() if sending else None
+        if sending:self.server.event('payload_sending',bytes=len(body),sha256=digest)
         try:
             self.send_response(status);self.send_header('Content-Length',str(len(body)))
             self.send_header('Content-Type','application/octet-stream' if kind=='payload' else 'application/json')
             self.send_header('Connection','close');self.send_header('Cache-Control','no-store');self.end_headers()
             if self.command!='HEAD':self.wfile.write(body);self.wfile.flush()
         except (BrokenPipeError,ConnectionResetError,TimeoutError):
-            self.server.event('transfer_interrupted',kind=kind);return
+            self.server.event('transfer_interrupted',kind=kind,**({'sha256':digest} if sending else {}));return
         if kind=='payload' and self.command=='GET':
             s=self.server
             with s.lock:
                 s.delivered.add(self.path)
                 if all(any(p.endswith('/'+name) for p in s.delivered) for name in ('uImage','appfs.img')):
                     s.metadata_open=False;s.complete.set()
-                s.event('payload_sent',bytes=len(body),sha256=hashlib.sha256(body).hexdigest())
+                s.event('payload_sent',bytes=len(body),sha256=digest)
         elif kind=='metadata':self.server.event('metadata_sent',sha256=hashlib.sha256(body).hexdigest())
     do_GET=respond
     do_POST=respond

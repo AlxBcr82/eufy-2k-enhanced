@@ -234,6 +234,14 @@ def guided_wizard(args):
             extra=['--model',target['station_sn'][:6]]
             if args.show_password:extra+=['--show-password']
             stage('login',*extra,*login_options)
+    if (state/'install-attempt.json').exists() and phase=='firmware_dispatch_pending':
+        # A transfer that broke before the image arrived installed nothing; any other outcome goes to verify.
+        from workflow import ssh_port_state
+        if ssh_port_state(load(state/'network.json')['camera_ip'])=='refused':
+            guide.section(5,'An install was started earlier; checking whether the firmware reached the camera.')
+            # Not eligible is not a failure: the attempt is kept and goes on to verification below.
+            try:stage('set-aside-attempt','--execute')
+            except Stop:guide.note('The earlier attempt is kept; checking it instead.')
     if not (state/'install-attempt.json').exists():
         restore_if_needed()
         if not (state/'network.json').exists():

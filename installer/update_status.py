@@ -11,10 +11,13 @@ ATTEMPTS={
     'pre-trigger-failed-reboot-requested':'Dispatch failed before the trigger and a reboot was requested. Recovery review is required.',
     'trigger-dispatching':'Update was dispatched or may have been dispatched. Resume verifies it; it never resends firmware.',
     'verified':'The saved update passed firmware and startup verification.',
+    'stock-network-confirmed':'Stock firmware was restored: the camera answered on the network with our SSH port closed. Its firmware was not read back.',
+    'superseded':'The installed image failed start-up and the camera fell back. The record is kept; the next update starts a new session.',
 }
 
 VERIFICATION_STAGES={
     'waiting-reboot':'Waiting to verify a new camera boot.',
+    'checking-clock':'Checking the camera clock on the new boot.',
     'checking-startup':'Checking streaming startup.',
     'reading-firmware':'Reading back installed firmware.',
     'checking-final-health':'Checking streaming health after firmware readback.',
@@ -62,7 +65,22 @@ def describe(root,camera,state=None):
             result['verification_stage']=stage
             result['message']+=' Last verification checkpoint: '+VERIFICATION_STAGES[stage]+' Verification is still pending. Resolve the interruption before resuming.'
 
-        if phase not in ('verified','trigger-dispatching'):result['resume_command']=None
+        if phase not in ('verified','trigger-dispatching','superseded'):result['resume_command']=None
+        # A dispatched stock restore is finished by uninstall, which takes no --state.
+        if phase=='trigger-dispatching' and saved.get('stock') is True:
+            # uninstall follows the camera's index, so only name it when the index is this session.
+            index=root/'updates'/(camera+'.json')
+            indexed=index.exists() and Path(load(index).get('state','')).absolute()==Path(state).absolute()
+            base=['./eufyctl']+([] if root==Path.home()/'.config/eufyctl' else ['--config-dir',str(root)])
+            result['resume_command']=shlex.join(base+['uninstall',camera]) if indexed else None
+            result['message']=('A stock restore was dispatched and is not confirmed. Resume checks it; it never resends firmware.' if indexed else
+                               'A stock restore was dispatched from this session, which is not the one recorded for the camera. Reconcile the records by hand; do not start another restore.')
+        # The next update is a new session: the superseded one is not resumed by path.
+        if phase=='superseded':
+            # The camera is still on the fallback boot that was inspected; a plain update would refuse it.
+            boot=(saved.get('superseded') or {}).get('boot')
+            base=command[:command.index('--state')] if '--state' in command else command
+            result['resume_command']=shlex.join(base+['--from-fallback',boot[:8]]) if isinstance(boot,str) and len(boot)==36 else None
     else:
         phase=record.get('phase')
         result['phase']=phase if phase in ('created','prepared') else 'unknown-preparation'

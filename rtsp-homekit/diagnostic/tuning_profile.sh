@@ -60,7 +60,8 @@ composition() {
  test -f "$stream/prepared" && test ! -L "$stream/prepared" || return 1
  test -f "$stream/recording-persistent" && test ! -L "$stream/recording-persistent" || return 1
  test -f "$stream/capture-persistent" && test ! -L "$stream/capture-persistent" || return 1
- for entry in 'audio-stream-mode:plain48' 'video-codec:h265' 'capture-mode:rtsp' 'frame-rate:20' 'audio-cursor:record-v1' 'recorder-timing:timed-v1' 'rtsp-gop:25-v1' 'encoder-buffers:rtsp2' 'jpeg-source2:fs2'; do
+ exact "$stream/capture-mode" rtsp || exact "$stream/capture-mode" video || return 1
+ for entry in 'audio-stream-mode:plain48' 'video-codec:h265' 'frame-rate:20' 'audio-cursor:record-v1' 'recorder-timing:timed-v1' 'rtsp-gop:25-v1' 'encoder-buffers:rtsp2' 'jpeg-source2:fs2'; do
   exact "$stream/${entry%%:*}" "${entry#*:}" || return 1
  done
  if test -e "$pending" || test -L "$pending"; then
@@ -130,7 +131,7 @@ choose|driver)
  # Existing codec/audio controls remain independent. A stored HEVC tuning
  # choice becomes inactive on a different pipeline, without changing it back.
  if ! exact "$state/recording-mode" plain || ! exact "$state/video-codec" h265 ||
-    ! exact "$state/capture-mode" rtsp || test ! -f "$state/enabled" || test -L "$state/enabled" ||
+    ! { exact "$state/capture-mode" rtsp || exact "$state/capture-mode" video; } || test ! -f "$state/enabled" || test -L "$state/enabled" ||
     test -e "$state/disabled" || test -L "$state/disabled" ||
     test -e "$state/trial" || test -L "$state/trial"; then
   record_choice native settings-incompatible; echo stock; exit 0

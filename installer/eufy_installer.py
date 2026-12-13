@@ -26,7 +26,7 @@ def main():
     from guide import indent_stage_output
     indent_stage_output()
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command', choices=['wizard','doctor','new','login','status','prepare','build','scan','discover','configure','probe','install','verify','rtsp','trial','confirm','rollback','restore-domain'])
+    p.add_argument('command', choices=['wizard','doctor','new','login','status','prepare','build','scan','discover','configure','probe','install','verify','set-aside-attempt','rtsp','trial','confirm','rollback','restore-domain'])
     source=p.add_mutually_exclusive_group()
     source.add_argument('--state',type=Path)
     source.add_argument('--resume',action='store_true',help='Wizard: choose a tracked installation')

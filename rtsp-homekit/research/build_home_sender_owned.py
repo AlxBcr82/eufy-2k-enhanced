@@ -3,6 +3,9 @@ import argparse,hashlib,json,subprocess,struct
 from audio_rate_audit import checked,mapped,APP_SHA
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
+# Guarded native code; the last two only with the readiness entry.
+REGIONS=((0x48bd0c,0x48d970),(0x48deac,0x48e224),(0x48e234,0x48e654),(0x48f6f0,0x48f7fc),(0x490750,0x4907dc),(0xa479b0,0xa479c0),(0xa47e40,0xa47e50),(0xa482c0,0xa482d0),
+         (0x48b8b8,0x48ba3c),(0x5b78d8,0x5b7b10))
 
 def build(compiler,output,app=None,unlocked_readiness=False):
  output=Path(output);output.mkdir(parents=True,exist_ok=True)
@@ -15,8 +18,8 @@ def build(compiler,output,app=None,unlocked_readiness=False):
  sources=[HERE/'home_sender_owned.c',HERE/'home_sender_owned.S']
  if app:
   native=checked(app,APP_SHA)
-  regions=((0x48bd0c,0x48d970),(0x48deac,0x48e224),(0x48e234,0x48e654),(0x48f6f0,0x48f7fc),(0x490750,0x4907dc),(0xa479b0,0xa479c0),(0xa47e40,0xa47e50),(0xa482c0,0xa482d0))
-  if unlocked_readiness:regions+=((0x48b8b8,0x48ba3c),(0x5b78d8,0x5b7b10))
+  regions=REGIONS[:8]
+  if unlocked_readiness:regions=REGIONS
   lines=[];entries=[]
   for i,(lo,hi) in enumerate(regions):
    words=struct.unpack('<'+'I'*((hi-lo)//4),mapped(native,lo,hi-lo))

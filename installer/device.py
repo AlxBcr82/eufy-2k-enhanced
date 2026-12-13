@@ -9,7 +9,7 @@ import re
 import subprocess
 import time
 from urllib.parse import quote
-from common import HERE, DIAG, Stop, require, load, save, sha, run, firmware_target as session, ipv4, progress
+from common import HERE, DIAG, Stop, require, audio_level_problem, load, save, sha, run, firmware_target as session, ipv4, progress
 
 def ssh(state,command,timeout=30,input=None):
     n=load(state/'network.json');host=ipv4(n['camera_ip'])
@@ -169,7 +169,8 @@ def reboot(state, expected_boot=None):
     except Stop:pass # SSH may close as reboot begins; require a new boot ID below.
     return wait_reboot(state,old)
 
-def audio_health(state):
+RTSP_SWITCHED_OFF_CAUSE='RTSP was switched off after it was set up, which adding the camera to Apple Home does. '
+def audio_health(state,advice=None):
     mode=ssh(state,'cat /tmp/eufy-streaming/audio-stream-mode 2>/dev/null || echo off').decode().strip()
     require(mode in ('off','plain48'),'Unsupported running audio mode for persistent health verification.')
     push=ssh(state,'pidof pushMuxer').decode().strip()
@@ -244,11 +245,17 @@ def audio_health(state):
                     'RTSP audio counters report a codec failure.')
             require(later.get('pcm_inputs',0)>=audio.get('pcm_inputs',0),'RTSP audio counters reset during verification.')
             if later.get('pcm_inputs',0)>audio.get('pcm_inputs',0):break
-        else:raise Stop('RTSP audio counters are stale or failed.')
+        else:
+            # Pairing in Apple Home after preparation switches native RTSP off; no client, no audio.
+            saved=ini(ssh(state,'cat /userdata/user_info/record.ini').decode())
+            require(saved.get('recordinfo','nas_enable',fallback='')=='1',RTSP_SWITCHED_OFF_CAUSE+(advice or ROLL_BACK))
+            raise Stop('RTSP audio counters are stale or failed.')
     require(ssh(state,'pidof pushMuxer').decode().strip()==push,'RTSP process restarted during audio verification.')
     return audio
 
-def health(state,expected_status,*,expected_boot=None):
+ROLL_BACK='Run rollback for this session, then resume the installation; no update is repeated.'
+RTSP_SWITCHED_OFF=RTSP_SWITCHED_OFF_CAUSE+ROLL_BACK
+def health(state,expected_status,*,expected_boot=None,advice=None):
     # Observe the entire camera-side admission window (480s), including its
     # final progress checks. A host timeout must not outrun a legitimate boot.
     from ssh_errors import SSHFailure
@@ -283,7 +290,13 @@ def health(state,expected_status,*,expected_boot=None):
                 time.sleep(5)
                 continue
             disconnected=None
-            require(status not in ('initialization-unconfirmed','audio48-trial-unconfirmed','updater-guard-refused','launcher-refused-stock-fallback','prepare-refused-stock-fallback','previous-unconfirmed-boot','persistent-tuning-fallback'),'Boot profile did not start. Inspect its reported failure before retrying.')
+            # A timed-out check leaves the profile running; only the others are stock streaming.
+            require(status not in ('initialization-unconfirmed','audio48-trial-unconfirmed'),
+                    'Start-up was not confirmed ('+status+'); the profile is still running. Inspect its start-up check before changing anything; no update is repeated.')
+            require(status!='updater-guard-refused',
+                    'The updater guard refused the launch (updater-guard-refused); Eufy\'s program was not started. Inspect the guarded launcher before changing anything; no update is repeated.')
+            require(status not in ('launcher-refused-stock-fallback','prepare-refused-stock-fallback','previous-unconfirmed-boot','persistent-tuning-fallback'),
+                    'Boot profile did not start ('+status+'); the camera is running stock streaming. '+(advice or ROLL_BACK))
             if not reporting:
                 waiting.enter_context(progress('Waiting for camera streaming startup'))
                 reporting=True
@@ -317,14 +330,14 @@ def health(state,expected_status,*,expected_boot=None):
     require(profile.get('profile_matches') is True and profile.get('profile_words')==expected_words,'Runtime profile mismatch.')
     enc=json.loads(ssh(state,'/system/streaming-v1/streaming-boot-state'+suffix+' inspect $(pidof home_security)'))
     from quality import PROFILES
-    audio=audio_health(state)
+    audio=audio_health(state,advice)
     expected_audio_format=1 if audio.get('capture_rate')==48000 else 0
     expected_home=list(PROFILES[quality]);expected_home[2]=fps
     width,height,kbps=running_rtsp_size(state)
     expected_encoder={'video_ready':True,'channel0':[width,height,fps,kbps],
                       'channel1':expected_home,'nas_active':1,'audio_format':expected_audio_format}
     observed_encoder={key:enc.get(key) for key in expected_encoder}
-    require(enc.get('video_ready') is True and enc.get('channel0')==expected_encoder['channel0'] and enc.get('channel1')==expected_home
+    require(enc.get('video_ready') is True and enc.get('channel0')==expected_encoder['channel0'] and home_matches(enc.get('channel1'),expected_home)
             and enc.get('nas_active')==1 and enc.get('audio_format')==expected_audio_format,
             'Encoder/RTSP settings do not match the profile. '
             'Observed: '+json.dumps(observed_encoder,sort_keys=True)+'. '
@@ -341,6 +354,13 @@ def running_frame_rate(state,build):
     rate=ssh(state,'if test -e /tmp/eufy-streaming/frame-rate || test -L /tmp/eufy-streaming/frame-rate; then test -f /tmp/eufy-streaming/frame-rate && test ! -L /tmp/eufy-streaming/frame-rate && test "$(wc -c < /tmp/eufy-streaming/frame-rate)" -le 3 && cat /tmp/eufy-streaming/frame-rate; else echo 25; fi').decode().strip()
     require(rate in ('20','25'),'Unknown running frame-rate profile.')
     return int(rate)
+
+HOME_RATE_CEILING=2000
+def home_matches(observed,expected):
+    """The Home channel keeps its size and frame rate; its bitrate follows Home, up to the encoder's ceiling."""
+    return (type(observed) is list and len(observed)==4 and observed[:3]==expected[:3]
+            and type(observed[3]) is int and 0<observed[3]<=HOME_RATE_CEILING)
+
 
 def rtsp_check(state, seconds=90):
     require(seconds in (30,90),'Unsupported playback check duration.')
@@ -376,19 +396,25 @@ def rtsp_check(state, seconds=90):
     rows=[json.loads(line) for line in output.splitlines()]
     final=next((r for r in reversed(rows) if r.get('event')=='finished'),{})
     require(final.get('video_width')==1920 and final.get('video_height')==1080,'RTSP is not 1080p.')
-    frames,elapsed=final.get('video_frames'),final.get('elapsed_seconds')
-    require(type(frames) is int and frames>0 and type(elapsed) in (int,float) and elapsed>=seconds,
-            'RTSP measurement window is incomplete.')
+    # The rate excludes the first 5 s: a new client receives buffered video in a burst.
+    # The window is timed from the spawn, so allow up to 10 s for the first frame.
+    frames,elapsed=final.get('steady_video_frames'),final.get('steady_seconds')
+    require(type(frames) is int and frames>0 and type(elapsed) in (int,float) and elapsed>=seconds-15
+            and final.get('elapsed_seconds',0)>=seconds,'RTSP measurement window is incomplete.')
+    # The steady span ends at the last frame, so video that stopped early needs its own check.
+    stall=final.get('video_stall_seconds')
+    require(type(stall) is int and stall<=2,'RTSP video stopped before the end of the check.')
     delivered_fps=frames/elapsed
     require(final.get('passed') is True and expected_fps*.92<delivered_fps<=expected_fps*1.08,
             'RTSP decode or delivered frame-rate check failed for the running profile.')
+    level_problem=audio_level_problem(final);require(level_problem is None,level_problem)
     require(running_frame_rate(state,build)==expected_fps,'Frame-rate profile changed during RTSP playback.')
     require(identity(state)==boot,'Camera rebooted during RTSP playback.')
     save(state/'rtsp.json',{'boot_id':boot,'time':time.time(),'decode':final,'readiness':readiness,'footage_saved':False,
                           'expected_fps':expected_fps,'delivered_fps':delivered_fps,
-                          'frame_rate_scope':'Average decoded frames per wall second; not proof of even cadence or long-term continuity.'})
+                          'frame_rate_scope':'Average decoded frames per wall second after the first 5 s; not proof of even cadence or long-term continuity.'})
     from guide import say
-    say('RTSP video, audio, resolution and delivered frame rate passed.','✓ RTSP video and sound look right.')
+    say(f"RTSP video, audio (peak {final['audio_peak_db']:g} dB), resolution and delivered frame rate passed.",'✓ RTSP video and sound look right.')
 
 def homekit_paired(state):
     resume=ini(ssh(state,'cat /userdata/user_info/homekit_resume.ini').decode())

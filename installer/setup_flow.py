@@ -25,6 +25,11 @@ def last_line(result):
     return lines[-1] if lines else 'no output'
 
 
+def problems(result):
+    found = [l[9:] for l in result.stdout.splitlines() if l.startswith('Problem: ')]
+    return ' '.join(found) or last_line(result)
+
+
 def read(config_dir, *args):
     result = cli(config_dir, *args, '--json')
     require(result.returncode == 0, 'Could not read ' + args[0] + ' from the camera: ' + last_line(result))
@@ -32,8 +37,10 @@ def read(config_dir, *args):
 
 
 def trial_ready(timing):
-    """What timing persist needs: a confirmed start on a verified, anchored RTSP timing trial."""
-    return (timing.get('streaming_confirmed') is True and timing.get('running_mode') == 'rtsp' and
+    """What timing persist needs: a confirmed start on a verified, anchored timing trial it can retain."""
+    # A video trial can only be kept by firmware whose policy has a saved value for it.
+    retainable = ('rtsp', 'video') if timing.get('video_retainable') else ('rtsp',)
+    return (timing.get('streaming_confirmed') is True and timing.get('running_mode') in retainable and
             timing.get('runtime_verified') is True and timing.get('correction_state') == 'anchored' and
             timing.get('pending_next_boot') == 'off')
 
@@ -67,8 +74,10 @@ def wanted(config_dir, camera):
     recording, quality = status['recording'], status['quality']
     encoder = quality.get('rtsp_sd_encoder') or []
     return {
-        'timing': timing.get('configured_mode') == 'rtsp',
+        'timing': timing.get('configured_mode') in ('rtsp', 'video'),
         'trial': trial_ready(timing),
+        # A new set-up tries Home video timing as well where the firmware can keep it.
+        'trial_mode': 'video' if timing.get('video_retainable') else 'rtsp',
         'plain': (recording.get('configured'), recording.get('clips_configured'), recording.get('retention_configured')) == ('plain', 'events', 'oldest'),
         'hevc': status['codec'].get('configured') == 'h265',
         'steady20': quality['streaming_profile'].get('configured') == 'steady20',
@@ -121,6 +130,27 @@ def restart(config_dir, camera, why):
     result = cli(config_dir, 'reboot', camera, '--apply')
     require('"new_boot_verified": true' in result.stdout,
             'The restart could not be confirmed. Check ./eufyctl status ' + camera + ' before going on.')
+    check_clock(config_dir, camera)
+
+
+def check_clock(config_dir, camera, seconds=180):
+    """The camera's clock is read against this computer after a restart and before anything is measured."""
+    end = time.monotonic() + seconds
+    while True:
+        offset = read(config_dir, 'clock', camera)
+        if offset.get('within_five_seconds_of_host') is True:
+            bounds = offset.get('offset_from_host_seconds', {})
+            guide.detail('Camera clock: %+.1f to %+.1f s from this computer.'
+                         % (bounds.get('minimum', 0), bounds.get('maximum', 0)))
+            return
+        # The camera sets its clock some tens of seconds into a start.
+        if time.monotonic() >= end:
+            break
+        time.sleep(5)
+    import shlex
+    fix = ['./eufyctl'] + (['--config-dir', str(config_dir)] if config_dir else []) + ['clock', camera, 'set', '--apply']
+    raise Stop('The camera clock is not within 5 s of this computer. Set it once with ' + shlex.join(fix)
+               + ', then run setup again; nothing else was changed.')
 
 
 def setup(args):
@@ -142,6 +172,9 @@ def setup(args):
     todo += [label for key, label, _ in STEPS if not have[key]]
     todo += ['ONVIF for recorder apps'] if not have['onvif'] else []
     if not todo:
+        # A run that stopped on the clock after its last restart resumes here with everything saved.
+        if args.apply:
+            check_clock(config_dir, camera)
         guide.done('Everything recommended is already set.')
     else:
         if not (guide.active() and args.apply):
@@ -158,11 +191,14 @@ def setup(args):
 def finish(config_dir, camera, have):
     if not have['timing']:
         if not have['trial']:
-            apply(config_dir, camera, ('timing', '{camera}', 'rtsp'), 'RTSP timing trial saved for the next start')
+            mode = have.get('trial_mode', 'rtsp')
+            apply(config_dir, camera, ('timing', '{camera}', mode), ('RTSP and HomeKit' if mode == 'video' else 'RTSP') + ' timing trial saved for the next start')
             restart(config_dir, camera, 'Restarting once to try the timing…')
+        if have['trial']:
+            check_clock(config_dir, camera)
         guide.step('Waiting for the timing trial to settle…')
         require(wait_for_trial(config_dir, camera), 'The timing trial did not settle; nothing else was changed.')
-        apply(config_dir, camera, ('timing', '{camera}', 'persist'), 'RTSP timing kept for every start')
+        apply(config_dir, camera, ('timing', '{camera}', 'persist'), 'Timing kept for every start')
     changed = False
     for key, label, words in STEPS:
         if not have[key]:
@@ -175,6 +211,9 @@ def finish(config_dir, camera, have):
         (guide.status if guide.quiet() else guide.done)('Started with the new settings.')
     if not have['onvif']:
         apply(config_dir, camera, ('onvif', '{camera}', 'enable'), 'ONVIF on for recorder apps')
+    # Also on a resumed run, where no restart happened this time.
+    if not changed:
+        check_clock(config_dir, camera)
     result = cli(config_dir, 'check', camera, '--seconds', '30')
-    require(result.returncode == 0 and 'passed' in result.stdout, 'The closing RTSP check did not pass: ' + last_line(result))
+    require(result.returncode == 0 and 'passed' in result.stdout, 'The closing RTSP check did not pass: ' + problems(result))
     guide.done('Recommended settings on; RTSP video and sound checked.' if guide.quiet() else 'RTSP video and sound checked.')

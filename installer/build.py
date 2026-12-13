@@ -225,6 +225,9 @@ def build(state):
     compiler+=['-DAUDIO_STREAM_MODULE_PATH="/system/streaming-v1/audio-dispatch48.so"']
     from build_home_sender_owned import build as build_owned
     owned_report=build_owned(zig,out/'home-owned-sender',tree/'bin/home_security',unlocked_readiness=True)
+    # Its guards expect stock code, and the profile is applied first: a profile word inside them stops start-up.
+    from build_home_sender_owned import REGIONS as owned_regions
+    require(not any(lo<=r['address']<hi for r in rows for lo,hi in owned_regions),'Streaming profile conflicts with the Home sender guards.')
     shutil.copyfile(out/'home-owned-sender/home-sender-owned.so',package/'home-sender-owned.so')
     (package/'home-sender-owned.so').chmod(0o644)
     compiler+=['-DHOME_SENDER_OWNED_TRIAL=2']
@@ -265,7 +268,7 @@ def build(state):
     control_compiler=compiler+['-Oz','-flto','-ffunction-sections','-fdata-sections','-Wl,--gc-sections']
     for source,name in [('audio_pcm_route.c','audio-pcm-route'),('camera_load.c','camera-load')]:
         # Share the static scanner/libc with the existing read-only utility.
-        extra=['-DSTREAMING_BOOT_STATE_ENTRY','-DHOMEKIT_OBSERVE_ENTRY',
+        extra=['-DSTREAMING_BOOT_STATE_ENTRY','-DHOMEKIT_OBSERVE_ENTRY','-DPROFILE_COMPACT',
                '-DJPEG_SOURCE2_INSPECTOR','-I',out/'jpeg-source2',DIAG/'jpeg_source2_inspect.c',
                '-DMULTI_PROFILE_HEADER="streaming_launch_profiles.h"','-DJPEG_NATIVE_HEADER="jpeg_native.h"',
                DIAG/'streaming_boot_state.c',DIAG/'homekit_observe.c'] if name=='camera-load' else []
@@ -328,11 +331,11 @@ def build(state):
     from vendor_log import redirect as redirect_vendor_logs
     redirect_vendor_logs(tree)
     # The image has no room to spare; comment-only lines in our scripts can go.
-    from shell_strip import strip_comments
+    from shell_strip import strip_script
     for parent in (package,diagnostic):
         for script in sorted(parent.glob('*.sh')):
             if script.is_symlink() or not script.is_file():continue
-            mode=script.stat().st_mode;script.write_text(strip_comments(script.read_text()));script.chmod(mode)
+            mode=script.stat().st_mode;script.write_text(strip_script(script.read_text()));script.chmod(mode)
             run(['sh','-n',script])
     names=[p.name for p in sorted(package.iterdir())]+['../bin/pushMuxer','../lib/libfdk-aac.so.2.0.0','../lib/audio.ko','../init/sc3235_up.sh','../zx_log.conf','../stream_log.conf']
     (package/'manifest.md5').write_text(''.join(hashlib.md5((package/name).read_bytes()).hexdigest()+'  '+name+'\n' for name in names));(package/'manifest.md5').chmod(0o644)

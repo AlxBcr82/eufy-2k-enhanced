@@ -9,7 +9,7 @@ from common import load, session, camera_label, sha
 
 PHASES={
     'created':('Preparation',''),
-    'firmware_dispatch_pending':('Update outcome not verified','Resume verification of the recorded attempt; never replay the flash automatically.'),
+    'firmware_dispatch_pending':('Update outcome not verified','Resume: it verifies the recorded attempt, or sets it aside if the firmware image never reached the camera; never replay the flash by hand.'),
     'files_transferred_reboot_unverified':('Files transferred; startup not verified','Resume to verify firmware and startup. Do not repeat the flash.'),
     'installed_stock':('Firmware installed; streaming setup pending','Resume to configure streaming. Pair the camera with Apple Home when prompted.'),
     'streaming_trial_prepared':('Streaming setup interrupted','Resume streaming setup from its saved checkpoint; firmware will not be resent.'),
@@ -70,7 +70,7 @@ def describe(state,config_dir=None):
     attempted=(state/'install-attempt.json').exists()
     result['flash_attempt_recorded']=attempted
     if attempted:
-        result['next']='Resume verification of the recorded attempt; never replay the flash automatically.'
+        result['next']='Resume: it verifies the recorded attempt, or sets it aside if the firmware image never reached the camera; never replay the flash by hand.'
         if result['phase'] in PHASES and PHASES[result['phase']][1]:
             result['next']=PHASES[result['phase']][1]
     elif result['phase']=='confirmed':result['next']=PHASES['confirmed'][1]

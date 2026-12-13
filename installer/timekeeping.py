@@ -9,9 +9,9 @@ HELPER='/system/streaming-v1/time-probe'
 
 
 def validate_options(action,server,seconds,apply=False):
-    require(action in ('status','probe','configure','disable'),'Unknown clock action.')
-    require(not apply or action in ('configure','disable'),'--apply is only valid for configure or disable.')
-    if action in ('status','disable'):
+    require(action in ('status','probe','configure','disable','set'),'Unknown clock action.')
+    require(not apply or action in ('configure','disable','set'),'--apply is only valid for configure, disable or set.')
+    if action in ('status','disable','set'):
         require(server is None and seconds==5,'Server and deadline options require clock probe or configure.')
         return
     require(isinstance(server,str),'Specify a private LAN NTP server with --server IP.')

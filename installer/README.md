@@ -12,6 +12,11 @@ authentication failures and incorrect event timestamps even when RTSP plays.
 Clients can retrieve ONVIF device time to compensate for authentication, but
 this does not correct the camera's timestamps.
 
+`./eufyctl clock camera set --apply` sets the camera's time once from your
+computer and measures it again. The timezone is left alone. Updates and `setup`
+read the clock after each restart and stop if it stays more than 5 s out,
+because the checks that follow depend on it.
+
 Cameras without internet access need a reachable LAN time source, such as an
 always-on NAS with NTP enabled. Test it without changing camera time:
 
@@ -271,6 +276,16 @@ verification was interrupted, it shows the last recorded check if available;
 this is not a live health result. Resuming repeats verification, including full
 firmware readback, without resending the update.
 
+If an update installs but the camera will not start on it, the camera falls
+back to Eufy's own streaming and the update can never verify. Look at the
+camera first (`./eufyctl status camera`, `./eufyctl profile camera status`).
+Then `./eufyctl update camera --supersede-failed BOOT` closes that update and
+keeps its record, `./eufyctl profile camera retry --apply` clears the refused
+start, and `./eufyctl update camera --from-fallback BOOT` sends a corrected
+image. `BOOT` is the first 8 characters of the boot id the commands print, so
+each one acts only on the boot you inspected. Neither has been needed on a
+camera since it was built; both are covered by tests.
+
 After successful verification, `update` removes obsolete, verified SD installer
 payloads while keeping the five newest verified payload sets. Recordings and
 local firmware/recovery copies are retained. An interrupted cleanup never causes
@@ -318,7 +333,13 @@ Use the original private installation directory for `PATH`. This reboots the
 camera and retains SSH; it is not a factory-firmware reflash. Do not use it while
 an update may still be in progress.
 
-Permanent internet isolation is gated, and timing correction remains off by default.
+Even frame timing for Home video is a separate, saved setting. `setup` turns
+it on for a new installation. On a camera that was set up before v1.6, run
+`./eufyctl timing camera video --apply`, restart it with `./eufyctl reboot
+camera --apply`, then `./eufyctl timing camera persist --apply` and restart
+once more. Updating the firmware does not switch it on by itself.
+
+Permanent internet isolation is gated.
 The Fixed persistent streaming profile has passed normal reboot, startup-failure
 fallback and explicit retry. Final storage, playback and Pan/Tilt checks remain.
 Experimental trials need recovery and playback testing;

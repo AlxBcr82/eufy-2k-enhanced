@@ -79,7 +79,7 @@ def status(target, ssh):
     require(set(rows)==KEYS,'Incomplete streaming profile status.')
     choices={'version':('absent','1'),'configured':('off','steady20-v1'),
              'selection':('absent','native','steady20-v1','fallback'),
-             'recording':('native','plain'),'codec':('h264','h265'),'timing':('off','rtsp')}
+             'recording':('native','plain'),'codec':('h264','h265'),'timing':('off','rtsp','video')}
     for key,values in choices.items():require(rows[key] in values,'Unrecognized streaming profile state: '+key)
     for key in ('enabled','other_pending','requests','related_pending','trial'):
         require(rows[key] in ('yes','no'),'Invalid streaming profile flag.')
@@ -90,7 +90,7 @@ def status(target, ssh):
         require(re.fullmatch(r'[a-z0-9-]{1,64}',rows[key]) is not None,'Invalid streaming startup receipt.')
     supported=rows['version']=='1'
     configured='steady20' if rows['configured']=='steady20-v1' else 'off'
-    compatible=rows['recording']=='plain' and rows['codec']=='h265' and rows['timing']=='rtsp' and rows['enabled']=='yes'
+    compatible=rows['recording']=='plain' and rows['codec']=='h265' and rows['timing'] in ('rtsp','video') and rows['enabled']=='yes'
     pending=any(rows[key]!='none' for key in ('tuning_pending','recording_pending','capture_pending')) or rows['other_pending']=='yes'
     active=rows['selection']=='steady20-v1' and rows['driver']=='empty-v1'
     next_rate=20 if supported and configured=='steady20' and compatible and not pending else 25
@@ -104,7 +104,7 @@ def status(target, ssh):
                  and rows['other_pending']=='no' and rows['requests']=='no')
     uuid=r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
     legacy_retry=(supported and rows['recording']=='native' and rows['codec']=='h264'
-                  and rows['timing']=='rtsp' and rows['enabled']=='yes' and rows['trial']=='no'
+                  and rows['timing'] in ('rtsp','video') and rows['enabled']=='yes' and rows['trial']=='no'
                   and rows['requests']=='no' and rows['tuning_pending']=='none' and rows['recording_pending']=='none'
                   and ((rows['capture_pending']=='previous' and rows['failed_boot']==rows['capture_failed_boot'])
                        or (rows['capture_pending']=='none' and rows['failed_boot']==rows['archived_capture']))
@@ -152,7 +152,7 @@ done
 COMPATIBLE=r'''
 exact "$state/recording-mode" plain
 exact "$state/video-codec" h265
-exact "$state/capture-mode" rtsp
+exact "$state/capture-mode" rtsp || exact "$state/capture-mode" video
 test -f "$state/enabled" && test ! -L "$state/enabled" || exit 1
 for name in disabled trial boot-pending; do test ! -e "$state/$name" && test ! -L "$state/$name" || exit 1; done
 for path in "$state/capture-next-boot" "$state/audio-driver-next-boot"; do test ! -e "$path" && test ! -L "$path" || exit 1; done
@@ -175,7 +175,7 @@ exact /proc/sys/kernel/random/boot_id @BOOT@
 exact "$state/boot-pending" @FAILED@
 exact "$state/recording-mode" native
 exact "$state/video-codec" h264
-exact "$state/capture-mode" rtsp
+exact "$state/capture-mode" rtsp || exact "$state/capture-mode" video
 test -f "$state/enabled" && test ! -L "$state/enabled" || exit 1
 for name in disabled trial tuning-boot-pending recording-boot-pending; do
  test ! -e "$state/$name" && test ! -L "$state/$name" || exit 1

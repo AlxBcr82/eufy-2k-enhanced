@@ -3,7 +3,7 @@ import json
 import os
 import subprocess
 import quality
-from common import DIAG, Stop, require
+from common import DIAG, Stop, audio_level_problem, require
 from resolution import size
 from progress import elapsed_progress
 
@@ -51,6 +51,7 @@ def streaming(target, seconds, *, settings, rtsp, ssh):
     try:expected_size=list(size(served)[:2]) if served==after.get('rtsp_resolution','1080p') else None
     except Stop:expected_size=None
     expected_rate=48000 if high_rate else 16000
+    level_problem=audio_level_problem(final)
     checks={
         'checker-exit':result.returncode==0,
         'decode':final.get('passed') is True,
@@ -61,6 +62,7 @@ def streaming(target, seconds, *, settings, rtsp, ssh):
         'audio-capture-rate':capture_rate_matches,
         'video-format':expected_size is not None and [final.get('video_width'),final.get('video_height')]==expected_size and final.get('video_codec')==expected_codec,
         'audio-format':final.get('audio_rate')==expected_rate,
+        'audio-level':level_problem is None,
         'frame-rate-profile':after_fps==expected_fps==final.get('frame_timing',{}).get('expected_fps'),
     }
     failures=[name for name,passed_check in checks.items() if not passed_check]
@@ -70,7 +72,7 @@ def streaming(target, seconds, *, settings, rtsp, ssh):
     observation={name:{k:sample[k] if type(sample.get(k)) is int else None for k in observed_keys}
                  for name,sample in (('before',audio_before),('after',audio_after))}
     passed=not failures
-    return {'passed':passed,'failure_reasons':failures,'checker_exit_code':result.returncode,'audio_observation':observation,'same_boot':same_boot,'same_rtsp_process':same_service,'live_audio':audio_live,
+    return {'passed':passed,'failure_reasons':failures,'checker_exit_code':result.returncode,'audio_observation':observation,'same_boot':same_boot,'same_rtsp_process':same_service,'live_audio':audio_live,'audio_level_problem':level_problem,
             'live_pcm_audio':audio_live and not high_rate,'expected_video_codec':expected_codec,'expected_video_size':expected_size,'expected_audio_rate':expected_rate,
             'expected_frame_rate':expected_fps,
             'steady_media_timing':checks['frame-rate-profile'] and final.get('frame_timing',{}).get('steady_target_fps') is True,

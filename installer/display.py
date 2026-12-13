@@ -156,12 +156,15 @@ def render(command,result):
             if values is None:return 'unreadable'
             width,height,fps,kbps=values
             return f'{width}×{height}, '+(f'nominal {fps} fps' if fps is not None else 'frame rate pending validation')+f', {kbps} kbps'
+        def home(values):
+            if values is None or result.get('homekit_bitrate')!='requested':return encoder(values)
+            return encoder(values).rsplit(', ',1)[0]+', the bitrate Home asks for, up to 2000 kbps'
         lines=[result['camera']+' — video quality',
                'Saved profile: '+result['configured'],'Running profile: '+result['running'],
-               'HomeKit saved profile: '+encoder(result['homekit_encoder']),
+               'HomeKit saved profile: '+home(result['homekit_encoder']),
                'RTSP / SD next-boot profile: '+encoder(result['rtsp_sd_encoder'])]
         if result.get('running_homekit_encoder'):
-            lines.append('HomeKit running selection: '+encoder(result['running_homekit_encoder']))
+            lines.append('HomeKit running selection: '+home(result['running_homekit_encoder']))
             lines.append('RTSP / SD running selection: '+encoder(result['running_rtsp_sd_encoder']))
         if result.get('streaming_profile'):
             lines.append('Saved streaming profile: '+result['streaming_profile']['configured']+'.')
@@ -171,7 +174,7 @@ def render(command,result):
         if not result['supported']:lines.append('Selectable profiles are unavailable on this firmware.')
         return '\n'.join(lines+['Profile targets; actual frame pacing and playback have not been measured.'])
     if command=='timing':
-        modes={'off':'Off','rtsp':'RTSP / plain MP4','video':'RTSP / plain MP4 and HomeKit (trial)'}
+        modes={'off':'Off','rtsp':'RTSP / plain MP4','video':'RTSP / plain MP4 and HomeKit'}
         corrections={'off':'Off','waiting-for-frame':'Waiting for a frame','initializing':'Starting',
                      'anchored':'Using capture timestamps','latched-off':'Disabled after a clock change',
                      'unverified':'Not verified','unknown':'Unknown'}
@@ -318,9 +321,10 @@ def render(command,result):
             gaps=(r.get('frame_timing') or {}).get('gaps_over_80ms')
             lines.append(f"Video: {r['video_codec'].upper()} {r.get('video_width')}×{r.get('video_height')}, "
                          f"{r.get('video_frames')} frames, gaps over 80 ms: {gaps}, stalls: {r.get('video_stall_seconds')} s")
-            lines.append(f"Audio: {r.get('audio_rate')} Hz, stalls: {r.get('audio_stall_seconds')} s")
+            lines.append(f"Audio: {r.get('audio_rate')} Hz, peak {r.get('audio_peak_db')} dB, mean {r.get('audio_mean_db')} dB, stalls: {r.get('audio_stall_seconds')} s")
             lines.append(f"Errors: decoder {r.get('decoder_errors')}, timestamp {r.get('timestamp_errors')}, network {r.get('network_errors')}")
-        for reason in result.get('failure_reasons') or []:lines.append('Problem: '+str(reason))
+        for reason in result.get('failure_reasons') or []:
+            lines.append('Problem: '+str(result.get('audio_level_problem') if reason=='audio-level' else reason))
         return '\n'.join(lines+['Nothing was saved and Home playback was not checked. Full detail: --json'])
     if command=='quality-change':
         w,h=result['homekit_encoder'][:2];name=f"HomeKit quality '{result['action']}' ({w}×{h})"

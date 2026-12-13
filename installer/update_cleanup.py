@@ -16,7 +16,7 @@ def candidate(state,identity):
     r=load(state/'root-update.json');a=load(state/'root-update-attempt.json')
     b=load(state/'build.json');v=load(state/'verification.json')
     require(r.get('identity_sha256')==b.get('target_id_sha256')==v.get('target_id_sha256')==identity,'Update ownership differs.')
-    require(a.get('phase')=='verified' and all(v.get(k) is True for k in CHECKS),'Update readbacks are incomplete.')
+    require(a.get('phase') in ('verified','superseded') and all(v.get(k) is True for k in CHECKS),'Update readbacks are incomplete.')
     digest=b.get('sha256')
     require(isinstance(digest,str) and re.fullmatch('[0-9a-f]{64}',digest) and digest==a.get('image_sha256')==r.get('image_sha256')==v.get('image_sha256'),'Update image records disagree.')
     directory=r.get('stage_dir');require(isinstance(directory,str) and STAGE.fullmatch(directory),'Unrecognized update directory.')

@@ -37,7 +37,10 @@ def main():
     uninstall=sub.add_parser('uninstall',help='Return an installed camera to Eufy stock firmware over SSH')
     uninstall.add_argument('camera')
     uninstall.add_argument('--prepare-only',action='store_true',help='Build and check the stock files; do not touch the camera')
+    uninstall.add_argument('--from-fallback',metavar='BOOT',help='Restore stock from this inspected start-up fallback boot')
     update.add_argument('--inspected-boot',metavar='BOOT',help='Resume verification on this boot after an inspected reboot that followed the update reboot')
+    update.add_argument('--supersede-failed',metavar='BOOT',help='Close an update whose installed image failed start-up, on this inspected fallback boot; the record is kept')
+    update.add_argument('--from-fallback',metavar='BOOT',help='Start a new update from this inspected start-up fallback boot')
     cleanup=sub.add_parser('cleanup',help='Remove obsolete verified SD installer payloads; preserve recordings and local recovery copies')
     cleanup.add_argument('camera');cleanup.add_argument('--dry-run',action='store_true',help='Preview eligible payloads without deleting files')
     cleanup.add_argument('--state-root',type=Path,action='append',default=[],help='Also search this private parent directory for completed update sessions')
@@ -69,7 +72,7 @@ def main():
     status.add_argument('--json',action='store_true',help='Print detailed structured output')
     clock=sub.add_parser('clock',help='Inspect the camera clock and configure local-only timekeeping')
     clock.add_argument('camera')
-    clock.add_argument('action',nargs='?',default='status',choices=['status','probe','configure','disable'])
+    clock.add_argument('action',nargs='?',default='status',choices=['status','probe','configure','disable','set'])
     clock.add_argument('--server',help='Probe this private LAN IPv4 NTP server from the camera; no DNS or clock changes')
     clock.add_argument('--seconds',type=int,default=5,help='NTP probe deadline (1..30 seconds)')
     clock.add_argument('--apply',action='store_true',help='Save or disable the local-only time source; configuration starts after the next normal boot')
@@ -239,12 +242,12 @@ def main():
         if a.action=='cancel':
             print('Pending timing trial cancelled.' if result['camera_changes'] else 'Cancel the pending timing trial. Add --apply to save.')
         elif result['camera_changes']:
-            message=('Saved RTSP / SD timing for future boots.' if a.action=='persist' else
+            message=('Saved timing for future boots, applying to '+result.get('applies_to','RTSP and SD recording')+'.' if a.action=='persist' else
                      'Saved timing off for future boots.' if a.action=='off' else
                      'Scheduled a one-boot '+names[a.action]+' trial.')
             print(message+' Apply with: ./eufyctl reboot '+a.camera+' --apply')
         else:
-            message=('Retain verified RTSP / SD timing across boots.' if a.action=='persist' else
+            message=('Retain verified timing across boots, applying to '+result.get('applies_to','RTSP and SD recording')+'.' if a.action=='persist' else
                      'Disable timing on future boots.' if a.action=='off' else
                      'Try '+names[a.action]+' for one boot.')
             print(message+' Add --apply to save.')

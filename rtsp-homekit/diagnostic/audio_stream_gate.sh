@@ -274,7 +274,7 @@ main)
  if test ! -e "$runtime/capture-pre-main-exit" && test ! -L "$runtime/capture-pre-main-exit" &&
     test ! -e "$runtime/capture-launch-failure" && test ! -L "$runtime/capture-launch-failure" &&
     test ! -e "$runtime/capture-main-started" && test ! -L "$runtime/capture-main-started"; then fresh_pre_main_exit=1; fi
- unset EUFY_AUDIO_CAPTURE_CLOCK EUFY_AUDIO_CAPTURE_CURSOR EUFY_HEVC_GOP EUFY_MP4_TIMED EUFY_JPEG_SOURCE2 EUFY_PLAIN_SD EUFY_VIDEO_CODEC EUFY_MP4_RETENTION EUFY_MP4_LAYOUT EUFY_ENCODER_BUFFERS EUFY_MOTION_CACHE EUFY_NS48 EUFY_VIDEO_EARLY_RELEASE EUFY_HOMEKIT_TALK EUFY_RTSP_RESOLUTION
+ unset EUFY_AUDIO_CAPTURE_CLOCK EUFY_AUDIO_CAPTURE_CURSOR EUFY_HEVC_GOP EUFY_MP4_TIMED EUFY_JPEG_SOURCE2 EUFY_PLAIN_SD EUFY_VIDEO_CODEC EUFY_MP4_RETENTION EUFY_MP4_LAYOUT EUFY_ENCODER_BUFFERS EUFY_MOTION_CACHE EUFY_NS48 EUFY_VIDEO_EARLY_RELEASE EUFY_HOMEKIT_TALK EUFY_RTSP_RESOLUTION EUFY_INSTANT_LIVE
  timed_selection
  capture_cursor_selection
  if test "$cursor" = 1; then EUFY_AUDIO_CAPTURE_CURSOR=observe-v1; export EUFY_AUDIO_CAPTURE_CURSOR; fi
@@ -342,6 +342,10 @@ main)
   case "$EUFY_HOMEKIT_TALK" in count-v1|play-v1|play24-v1) ;; *) exit 1;; esac
   test "$talk" = "$runtime/homekit-talk" || test "$EUFY_HOMEKIT_TALK" = play24-v1 || exit 1
   export EUFY_HOMEKIT_TALK
+ fi
+ # Instant Home live view, unless the owner has turned it off.
+ if test ! -e "$state/instant-live-off" && test ! -L "$state/instant-live-off"; then
+  EUFY_INSTANT_LIVE=v1; export EUFY_INSTANT_LIVE
  fi
  # Home re-reads the accessory only when its configuration number rises, so
  # raise it once each time the Speaker appears or goes.

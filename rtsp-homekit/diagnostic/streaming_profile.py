@@ -60,12 +60,26 @@ def profile(stock, quality='detail', fps=25):
     # and let the vendor's periodic parameter uploader report status later.
     # This neither acknowledges an upload nor bypasses the updater guard.
     add(0x5536cc, 0x0c1513b9, 0x10000029, 'defer-startup-ota-report')
+    # That deferred report, and the device-info report, retry every 30 s while
+    # the cloud is blocked. Each failure rewrote meterzone_info and called sync()
+    # with the retry flag it had just read as 1; skip only those rewrites.
+    add(0x536b24, 0x0c14ee9e, 0, 'retry-flag-resave')
+    add(0x536c64, 0x0c14ee9e, 0, 'retry-flag-resave')
+    # The timestamp overlay redrew every 200 ms; 0.46 s still shows every second.
+    add(0x60f5d4, 0x3c020003, 0x3c020007, 'overlay-redraw-interval')
     for addr, new in zip(array(live, 'route_addr'), array(live, 'route_word')):
         add(addr, 0, new, 'homekit-channel1')
     block(0x49aa04, live, 'auto', 'primary-quality-preference')
     add(0x4883dc, 0x24020384, 0x240205dc, 'primary-promotion-rate')
+    # Home's requested bitrate is kept (41, 42 were the forced rate and its store).
     block(0x615f98, live, 'shared1080', 'shared-'+quality+f'-{fps}fps',
-          {23: 0x24020000|width, 27: 0x24020000|height, 41: 0x24020000|rate, 43: 0x24020000|fps})
+          {23: 0x24020000|width, 27: 0x24020000|height, 41: 0, 42: 0, 43: 0x24020000|fps})
+    # A bitrate-only request calls EUFYHAL_Homekit_SetBitRate instead of rebuilding the encoder.
+    add(0x6158bc, 0x14620004, 0x8fc40040, 'live-bitrate')
+    add(0x6158c0, 0, 0x0c185545, 'live-bitrate')
+    add(0x6158c4, 0x00001021, 0x8fc50028, 'live-bitrate')
+    # The vendor's check at 0x4891e0, which drops Home's key-frame requests while it records, stays:
+    # letting them through broke Home's recordings on 29 November and 7 December.
     add(0x609f50, 0x2c420641, 0x2c4207d1, 'bitrate-ceiling')
     block(0x6159e4, live, 'size1296', 'channel1-dimensions')
     block(0x48a290, live, 'type1296', 'resolution-recognizer')
@@ -135,6 +149,17 @@ def launcher_header(detail, balanced, detail20=None, balanced20=None):
         lines.extend(('#define '+name.upper()+'_WIDTH %du'%width,
                       '#define '+name.upper()+'_HEIGHT %du'%height,
                       '#define '+name.upper()+'_RATE %du'%rate))
+    # The boot inspector only verifies: it carries the sites and one hash per profile
+    # (detail, balanced, then the 20 fps pair) in place of the tables.
+    def fnv(rows):
+        h=2166136261
+        for r in rows:
+            for byte in struct.pack('<I',r['after']):h=(h^byte)*16777619&0xffffffff
+        return h
+    lines.extend(('#ifdef PROFILE_COMPACT','static const uint32_t profile_addresses[]={'+
+                  ','.join('0x%x'%r['address'] for r in detail)+'};',
+                  'static const uint32_t profile_hashes[]={'+','.join('0x%08xu'%fnv(rows) for _,rows in profiles)+'};',
+                  '#else'))
     for name,rows in profiles[:2]:
         lines.append('static const struct patch_word '+name+'[]={')
         lines.extend(' {0x%08x,0x%08x,0x%08x},'%(r['address'],r['before'],r['after']) for r in rows)
@@ -154,6 +179,7 @@ def launcher_header(detail, balanced, detail20=None, balanced20=None):
                       ' for(unsigned i=0;i<sizeof(fps20_delta)/sizeof(fps20_delta[0]);i++)',
                       '  fps20_words[fps20_delta[i].index].after=fps20_delta[i].after;',
                       ' return fps20_words;', '}'))
+    lines.append('#endif')
     return '\n'.join(lines)+'\n'
 
 
