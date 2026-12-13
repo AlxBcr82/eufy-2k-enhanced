@@ -39,6 +39,7 @@ def main():
     p.add_argument('--camera-ip');p.add_argument('--host-ip');p.add_argument('--ble-uuid');p.add_argument('--ble-name')
     p.add_argument('--port',type=int,default=8080)
     p.add_argument('--execute',action='store_true',help='Allow the selected camera-changing stage after its preflight.')
+    p.add_argument('--camera-is-stock',action='store_true',help='set-aside-attempt: close an attempt made before v1.6 on your statement that the camera runs stock firmware')
     p.add_argument('--validate',action='store_true',help='Wizard: include extended playback validation')
     confirmation=p.add_mutually_exclusive_group()
     confirmation.add_argument('--automated',action='store_true',help='Use automated streaming checks without claiming Home playback verification')

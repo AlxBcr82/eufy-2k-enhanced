@@ -241,7 +241,12 @@ def guided_wizard(args):
             guide.section(5,'An install was started earlier; checking whether the firmware reached the camera.')
             # Not eligible is not a failure: the attempt is kept and goes on to verification below.
             try:stage('set-aside-attempt','--execute')
-            except Stop:guide.note('The earlier attempt is kept; checking it instead.')
+            except Stop:
+                # Checking it needs the installer's SSH. While the camera still refuses that, say so here
+                # instead of failing a second time on the same closed port.
+                require(ssh_port_state(load(state/'network.json')['camera_ip'])!='refused',
+                        'The earlier attempt is kept, for the reason above. This check sent no firmware and changed nothing on the camera.')
+                guide.note('The earlier attempt is kept; checking it instead.')
     if not (state/'install-attempt.json').exists():
         restore_if_needed()
         if not (state/'network.json').exists():

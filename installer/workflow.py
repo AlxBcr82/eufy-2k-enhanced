@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import queue
 import re
+import shlex
 import socket
+import sys
 import signal
 import subprocess
 import threading
@@ -32,7 +34,28 @@ def camera_answers(camera):
     return subprocess.run(['ping','-c','1','-t','2',camera],capture_output=True).returncode==0
 
 ABANDON_WAIT=900
-def set_aside_attempt(state):
+OLDER_ATTEMPT=('This attempt was made before v1.6 and its transfer log cannot show whether the firmware image arrived. '
+               'Checking it needs SSH, which only the installed firmware has. If the camera runs Eufy\'s stock firmware and works in the Eufy app, close the attempt with:\n'
+               '  COMMAND\n'
+               'It sends the camera nothing, keeps every record, and then needs a new no-firmware probe before installing again. '
+               'It requires the camera to answer, to refuse the installer\'s SSH port, and 15 minutes to have passed. '
+               'It cannot prove the camera is on stock firmware: a camera that took the image but has its SSH switched off looks the same, and would be installed again.')
+def hardware_address(text):
+    """A MAC address in any common spelling as aa:bb:cc:dd:ee:ff, or None."""
+    digits=re.sub(r'[^0-9a-fA-F]','',text) if isinstance(text,str) else ''
+    return ':'.join(digits[i:i+2] for i in range(0,12,2)).lower() if len(digits)==12 else None
+
+def lan_hardware_address(host):
+    """The hardware address this computer currently has for an IPv4 neighbour, or None."""
+    out=subprocess.run(['arp','-n',host],capture_output=True,text=True).stdout
+    found=re.search(r'\bat ([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})\b',out)
+    return ':'.join(part.zfill(2) for part in found.group(1).lower().split(':')) if found else None
+
+def stage_command(state,*words):
+    """A stage command that works from any folder."""
+    return shlex.join([sys.executable,str(Path(__file__).resolve().parent/'eufy_installer.py'),words[0],'--state',str(Path(state).absolute()),*words[1:]])
+
+def set_aside_attempt(state,camera_is_stock=False):
     """Set aside an attempt whose app image never reached the camera; sends the camera nothing.
 
     The vendor updater flashes only after every file has downloaded and passed
@@ -42,7 +65,12 @@ def set_aside_attempt(state):
             and attempt.get('binding')==binding(state),
             'Only an attempt that stopped during the transfer can be set aside. Use verify.')
     events=load(state/'install-events.json') if (state/'install-events.json').exists() else None
-    require(isinstance(events,list) and 0<len(events)<100 and all(isinstance(e,dict) for e in events),
+    # Attempts made before v1.6 carry no id. Those versions also wrote the log only with its first event,
+    # so one that stopped before any event has no log file at all.
+    legacy='id' not in attempt
+    require(legacy or (isinstance(attempt['id'],str) and attempt['id']),'The attempt record is damaged. Use verify; nothing is sent again.')
+    if legacy and not (state/'install-events.json').exists():events=[]
+    require(isinstance(events,list) and len(events)<100 and all(isinstance(e,dict) for e in events) and (legacy or events),
             'The transfer log is missing or incomplete, so it cannot show what was sent. Use verify.')
     image=attempt.get('image_sha256')
     require(isinstance(image,str) and len(image)==64 and
@@ -51,27 +79,66 @@ def set_aside_attempt(state):
     # Not being recorded as sent is not enough: every start of the image must have a recorded failure.
     # Only a journal started for this attempt can show it; older logs name neither the payload nor the request.
     # In such a journal, no send of the image at all means no response for it ever started.
-    require(isinstance(attempt.get('id'),str) and events[0].get('event')=='attempt' and events[0].get('id')==attempt['id'],
-            'The transfer log does not belong to this attempt, or predates the send journal, so it cannot show whether the image arrived. Use verify; nothing is sent again.')
-    started=sum(e.get('event')=='payload_sending' and e.get('sha256')==image for e in events)
-    failed=sum(e.get('event')=='transfer_interrupted' and e.get('sha256')==image for e in events)
-    require(started==failed,'The transfer log does not show that the firmware image failed to arrive. Keep power connected and use verify; nothing is sent again.')
+    journalled=not legacy
+    # An attempt without an id whose log has a journal head is neither format: keep it.
+    require(journalled or not any(e.get('event')=='attempt' for e in events),
+            'The attempt record and its transfer log do not agree. Use verify; nothing is sent again.')
+    if journalled:
+        # A log headed by another attempt says nothing about this one, and no one's word replaces it.
+        require(events[0].get('event')=='attempt' and events[0].get('id')==attempt['id'],
+                'The transfer log does not belong to this attempt, so it cannot show whether the image arrived. Use verify; nothing is sent again.')
+        started=sum(e.get('event')=='payload_sending' and e.get('sha256')==image for e in events)
+        failed=sum(e.get('event')=='transfer_interrupted' and e.get('sha256')==image for e in events)
+        require(started==failed,'The transfer log does not show that the firmware image failed to arrive. Keep power connected and use verify; nothing is sent again.')
+    else:
+        # An attempt from before v1.6 has no such journal, and verify needs the SSH that only our firmware has.
+        # It is closed on the owner's statement, backed by what can be observed: see OLDER_ATTEMPT below.
+        require(camera_is_stock,OLDER_ATTEMPT.replace('COMMAND',stage_command(state,'set-aside-attempt','--execute','--camera-is-stock')))
+        domain=load(state/'domain.json') if (state/'domain.json').exists() else None
+        # Not needing restoration is not a receipt: one is written only when the camera acknowledged the write.
+        restored=domain is not None and domain.get('restoration_required') is False and (
+            domain.get('restoration_acknowledged') is True or domain.get('persistence_verified') is True)
+        require(restored,
+                ('The camera\'s server address still needs restoring.' if domain and domain.get('restoration_required') else
+                 'There is no record that the camera acknowledged having its server address restored.')+
+                ' Once 15 minutes have passed since the attempt, restore it with:\n  '+stage_command(state,'restore-domain','--execute')+
+                '\n(press SYNC on the camera when asked), then run this command again.')
     require(time.time()-attempt.get('time',time.time())>=ABANDON_WAIT,
             'Wait 15 minutes after the attempt before setting it aside; the camera may still be working.')
     camera=load(state/'network.json')['camera_ip']
     require(camera_answers(camera),'The camera does not answer on the network. Keep power connected and try again when it is back.')
-    port=ssh_port_state(camera)
-    require(port!='open','The camera answers on the installer SSH port, so the firmware may be installed. Use verify.')
-    require(port=='refused','The installer SSH port could not be checked (no answer, not a refusal), so the camera\'s firmware is unknown. Use verify.')
+    if not journalled:
+        # The saved address may have gone to another device since. Only the camera's own hardware address,
+        # as this computer sees it at that address now, makes the refusals below the camera's.
+        expected=hardware_address(session(state).get('wifi_mac'))
+        require(expected,'This session has no record of the camera\'s Wi-Fi hardware address, so the device at its saved address cannot be identified. Use verify.')
+        require(lan_hardware_address(camera)==expected,
+                'The device at the camera\'s saved address ('+camera+') is not this camera, or this computer cannot see its hardware address '
+                '(it must be on the same network segment). Nothing was changed.')
+    # Our firmware starts its SSH on every boot unless that was switched off. Without a journal, ask three times.
+    for probe in range(1 if journalled else 3):
+        if probe:time.sleep(5)
+        port=ssh_port_state(camera)
+        require(port!='open','The camera answers on the installer SSH port, so the firmware may be installed. Use verify.')
+        require(port=='refused','The installer SSH port could not be checked (no answer, not a refusal), so the camera\'s firmware is unknown. Use verify.')
+    if not journalled:
+        from prompts import confirm
+        require(confirm('This closes the earlier attempt on your word that the camera runs Eufy\'s stock firmware and works in the Eufy app. Is that so?'),
+                'Nothing was changed.')
     n=len(list(state.glob('install-attempt-set-aside-*.json')))+1
     save(state/('install-attempt-set-aside-'+str(n)+'.json'),
-         {**attempt,'outcome':'not_installed_image_never_delivered','set_aside':time.time(),'events':events})
+         {**attempt,'outcome':'not_installed_image_never_delivered' if journalled else 'closed_on_owner_statement_camera_is_stock','set_aside':time.time(),'events':events,
+          **({} if journalled else {'evidence':{'installer_ssh_port':'refused on three probes','camera_answers':True,'hardware_address_matched':True,'server_address_restored':True}})})
     save(state/'install-set-aside.json',{'time':time.time(),'count':n})
     for name in ('probe.json','install-attempt.json'):(state/name).unlink(missing_ok=True)
     save(state/'state.json',{'schema':1,'phase':'created'})
     from guide import say
-    say('Earlier attempt set aside: its firmware image never reached the camera. A fresh no-firmware probe is required before installing.',
-        '✓ The firmware never reached the camera, so nothing was installed. Starting the install again.')
+    if journalled:
+        say('Earlier attempt set aside: its firmware image never reached the camera. A fresh no-firmware probe is required before installing.',
+            '✓ The firmware never reached the camera, so nothing was installed. Starting the install again.')
+    else:
+        say('Earlier attempt closed on your statement that the camera is on stock firmware; its records are kept. A fresh no-firmware probe is required before installing.',
+            '✓ Earlier attempt closed; its records are kept. Continue this same session with: ./eufyctl install --state '+shlex.quote(str(Path(state).absolute())))
 
 def configured(state):
     s=session(state);n=load(state/'network.json')
@@ -500,7 +567,7 @@ def dispatch(a,state):
     if a.command=='verify':device.verify(state);return
     if a.command=='set-aside-attempt':
         require(a.execute,'Add --execute to set the attempt aside; the camera is sent nothing.')
-        set_aside_attempt(state);return
+        set_aside_attempt(state,camera_is_stock=getattr(a,'camera_is_stock',False));return
     if a.command=='rtsp':device.rtsp_check(state);return
     if not a.execute:
         print(json.dumps({'stage':a.command,'execute':False,'camera_changes':False,'next':'Add --execute only when ready for this stage.'}));return

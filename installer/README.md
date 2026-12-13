@@ -92,6 +92,30 @@ It retains its name and opt-in login/validation preferences. Add
 uncertain recorded flash is verified, **never automatically sent again**.
 Original-server restoration is handled before another updater attempt.
 
+If the firmware transfer broke before the image reached the camera, resuming
+shows that from the transfer log, sets the attempt aside and starts the
+install again. An attempt made before v1.6 has no such log, and checking it
+needs SSH, which only the installed firmware has. If that camera still runs
+Eufy's stock firmware and works in the Eufy app, close the old attempt
+yourself, then resume:
+
+```sh
+python3 installer/eufy_installer.py set-aside-attempt --state PATH --execute --camera-is-stock
+./eufyctl install --state PATH
+```
+
+It sends the camera nothing and keeps every record. It needs the camera to
+answer on the network at its saved address with its own Wi-Fi hardware
+address (so your computer must be on the same network segment), to refuse the
+installer's SSH port three times running (our firmware opens that port unless
+its SSH has been switched off), its server address to have been restored, and 15 minutes to have passed since the attempt. It then asks you to
+confirm, because the rest is your word: these checks cannot tell a stock camera
+from one that took the image and has its SSH switched off, and that one would
+be installed a second time. If it says the server address still
+needs restoring, it prints the `restore-domain` command to run first. Run
+these from the folder that holds `eufyctl`, or use the full command the
+installer prints.
+
 The printed `--state PATH` command remains available for older sessions and
 explicit recovery. `install-status --state PATH` inspects saved checkpoints
 without contacting the camera. A failed local enrollment after confirmed
