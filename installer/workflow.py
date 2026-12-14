@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 import uuid
-from common import HERE, Stop, require, load, save, run, sha, session, ipv4, camera_label
+from common import HERE, Stop, require, load, save, run, sha, session, ipv4, camera_label, neighbour_hardware_address
 from server import Server, package
 import device
 
@@ -47,9 +47,7 @@ def hardware_address(text):
 
 def lan_hardware_address(host):
     """The hardware address this computer currently has for an IPv4 neighbour, or None."""
-    out=subprocess.run(['arp','-n',host],capture_output=True,text=True).stdout
-    found=re.search(r'\bat ([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})\b',out)
-    return ':'.join(part.zfill(2) for part in found.group(1).lower().split(':')) if found else None
+    return neighbour_hardware_address(host)
 
 def stage_command(state,*words):
     """A stage command that works from any folder."""
@@ -120,14 +118,8 @@ def set_aside_attempt(state,camera_is_stock=False,camera_mac=None):
         for _ in range(2):
             if seen:break
             camera_answers(camera);time.sleep(1);seen=lan_hardware_address(camera)
-        apple='/usr/bin/python3'
-        # Apple's launcher runs the Xcode or Command Line Tools copy, which reports that path.
-        apple_running=sys.executable==apple or sys.executable.startswith(('/Applications/Xcode','/Library/Developer/CommandLineTools/'))
         require(seen,'This computer has no hardware address for the camera\'s saved address ('+camera+'), so it cannot tell whether that is the camera. '
-                'It must be on the same network segment. Nothing was changed.'+
-                ('' if sys.platform!='darwin' or apple_running else
-                 ' If `arp -n '+camera+'` in Terminal shows an address, run this command with Apple\'s Python instead: '+
-                 shlex.join([apple,*sys.argv])))
+                'It must be on the same network segment. Nothing was changed.')
         require(expected,'This session has no record of the camera\'s Wi-Fi hardware address, so the device at its saved address cannot be identified. '
                 'Rerun with --camera-mac and the MAC address from the Eufy app\'s About Device page for this camera.')
         require(seen==expected,

@@ -232,6 +232,9 @@ def audio_health(state,advice=None):
         require(ssh(state,'pidof home_security').decode().strip()==main,'Camera process restarted during audio verification.')
     else:
         fallback=ssh(state,'if test -e /tmp/eufy-streaming/recording-fallback; then echo fallback; else echo clear; fi').decode().strip()
+        if fallback!='clear':
+            # An update's own advice covers retry and how to resume after the reboot.
+            if advice is None:retry_advice(state)
         require(fallback=='clear','Recording is in fallback after an earlier failed start. Inspect recording status, then explicitly select the recording format and reboot before resuming verification; no update will be replayed.')
         audio=json.loads(ssh(state,'cat /tmp/eufy-rtsp-pcm-status.json'))
         require(all(audio.get(k)==0 for k in ('decode_errors','encode_errors','format_errors')) and audio.get('pcm_inputs',0)>0,'Audio health check failed.')
@@ -252,6 +255,40 @@ def audio_health(state,advice=None):
             raise Stop('RTSP audio counters are stale or failed.')
     require(ssh(state,'pidof pushMuxer').decode().strip()==push,'RTSP process restarted during audio verification.')
     return audio
+
+STALE_MARKERS=r'''s=/data/eufy-streaming; b=$(cat /proc/sys/kernel/random/boot_id)
+if test -e $s/trial || test -L $s/trial; then echo trial
+elif test "$(cat /system/streaming-v1/tuning-profile-version 2>/dev/null || :)" != 1; then echo unsupported
+else r=none
+ for n in capture-boot-pending recording-boot-pending tuning-boot-pending boot-pending; do
+  if test -f $s/$n && test "$(cat $s/$n)" != "$b"; then r=stale; fi
+ done
+ if test $r = stale && { test -e $s/capture-next-boot || test -L $s/capture-next-boot ||
+    test -e $s/audio-driver-next-boot || test -L $s/audio-driver-next-boot; }; then r=request; fi
+ echo $r
+fi'''
+def enroll_hint(state):
+    """During a first install the camera has no eufyctl name yet; name the command that gives it one."""
+    try:ip=ipv4(load(state/'network.json')['camera_ip'])
+    except Exception:return ''
+    import shlex
+    return (' If eufyctl has no name for this camera yet, give it one first: ./eufyctl enroll <camera> --host '+ip
+            +' --key '+shlex.quote(str(state/'ssh_key'))+' --known-hosts '+shlex.quote(str(state/'known_hosts'))+'.')
+
+def retry_advice(state):
+    """Stop with the way out when an earlier boot's marker holds the fallback; return otherwise."""
+    # Retry refuses during a trial (the caller's own advice applies) or with a request pending (one reboot uses it up).
+    probe=ssh(state,STALE_MARKERS).decode().strip()
+    require(probe!='request','The camera is in fallback after an earlier boot did not finish starting, and a diagnostic request '
+            'is waiting for the next boot. Reboot once with reboot <camera> --apply; the camera uses the request up as it starts. '
+            'Then run profile <camera>: if it still offers Retry, run profile <camera> retry --apply and reboot again. Then resume; no update will be replayed.'+enroll_hint(state))
+    if probe!='stale':return
+    # Recommend retry only where profile status says it will accept this state.
+    import tuning
+    try:retry=tuning.status(state,lambda target,command:ssh(state,command).decode())['retry_available']
+    except Stop:retry=False
+    require(not retry,'The camera is in fallback after an earlier boot did not finish starting. '
+            'Clear it with profile <camera> retry --apply, reboot with reboot <camera> --apply, then resume; no update will be replayed.'+enroll_hint(state))
 
 ROLL_BACK='Run rollback for this session, then resume the installation; no update is repeated.'
 RTSP_SWITCHED_OFF=RTSP_SWITCHED_OFF_CAUSE+ROLL_BACK
@@ -295,6 +332,7 @@ def health(state,expected_status,*,expected_boot=None,advice=None):
                     'Start-up was not confirmed ('+status+'); the profile is still running. Inspect its start-up check before changing anything; no update is repeated.')
             require(status!='updater-guard-refused',
                     'The updater guard refused the launch (updater-guard-refused); Eufy\'s program was not started. Inspect the guarded launcher before changing anything; no update is repeated.')
+            if status in ('previous-unconfirmed-boot','persistent-tuning-fallback') and advice is None:retry_advice(state)
             require(status not in ('launcher-refused-stock-fallback','prepare-refused-stock-fallback','previous-unconfirmed-boot','persistent-tuning-fallback'),
                     'Boot profile did not start ('+status+'); the camera is running stock streaming. '+(advice or ROLL_BACK))
             if not reporting:

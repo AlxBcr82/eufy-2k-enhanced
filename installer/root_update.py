@@ -6,7 +6,7 @@ one-attempt journal precedes watchdog handoff and OTA dispatch.
 """
 import hashlib,json,os,re,secrets,shutil,signal,time
 from pathlib import Path
-from common import HERE,DIAG,Stop,require,load,save,sha,private_dir,new_state,session,firmware_target,lock,progress
+from common import HERE,DIAG,Stop,require,load,save,sha,private_dir,new_state,session,firmware_target,lock,progress,neighbour_hardware_address
 import control,device
 import update_cleanup
 
@@ -637,10 +637,7 @@ def tcp_state(host,port):
 
 def lan_mac(host):
     """The hardware address this Mac currently has for an IPv4 neighbour, or None."""
-    import subprocess
-    out=subprocess.run(['arp','-n',host],capture_output=True,text=True).stdout
-    found=re.search(r'\bat ([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})\b',out)
-    return ':'.join(part.zfill(2) for part in found.group(1).lower().split(':')) if found else None
+    return neighbour_hardware_address(host)
 
 def pings(host):
     import subprocess
@@ -738,8 +735,14 @@ def uninstall(args):
             mac=remote(target,'cat /sys/class/net/wlan0/address').strip().lower()
             require(re.fullmatch('[0-9a-f]{2}(:[0-9a-f]{2}){5}',mac),'The camera\'s hardware address could not be read; nothing was staged.')
             # Stock has no SSH: afterwards only this Mac's own view of that address can identify the camera.
-            require(lan_mac(target['host'])==mac,'This Mac cannot see the camera\'s hardware address (a routed network hides it), so a restore could not be confirmed afterwards. '
+            seen=lan_mac(target['host'])
+            for _ in range(2):
+                if seen:break
+                pings(target['host']);time.sleep(1);seen=lan_mac(target['host'])
+            require(seen,'This Mac has no hardware address for the camera\'s address ('+target['host']+'), so a restore could not be confirmed afterwards. '
                     'Run uninstall from the camera\'s own network segment; nothing was staged.')
+            require(seen==mac,'The device this Mac sees at '+target['host']+' does not have the hardware address the camera reports (on a routed network it sees only the gateway), '
+                    'so a restore could not be confirmed afterwards. Run uninstall from the camera\'s own network segment; nothing was staged.')
             save(state/'stock-restore.json',{'mac':mac})
             record=stage(target,state,record,payload=stock)
             # From here the restore is this camera's outstanding attempt: a second one must find it.

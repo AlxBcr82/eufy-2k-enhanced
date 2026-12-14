@@ -141,6 +141,8 @@ NATIVE_CHANGES=('RTSP becomes H.264; the vendor recorder cannot take HEVC',
                 'recordings are in the vendor\'s encrypted format, not MP4')
 
 
+FALLBACK_HELD=('An earlier boot that did not finish starting is holding the camera in its start-up fallback. '
+               'Clear it with profile <camera> retry --apply, then reboot.')
 def configure(target,action,ssh,apply=False,retention=None,clips=None):
     require(action in ('status','native','plain'),'Unknown recording action.')
     require(retention is None or (action=='plain' and retention in ('off','oldest')),'Choose plain recording to set retention.')
@@ -162,6 +164,26 @@ def configure(target,action,ssh,apply=False,retention=None,clips=None):
     if retention is not None:require(current['retention_supported'],'Install firmware with MP4 retention support first. No setting changed.')
     require(not current['temporary_trial'],'Finish the temporary audio trial before saving a recording format.')
     require(ssh(target,'cat /userdata/user_info/ota_label')=='\x00'*4,'Native OTA state is pending or unrecognized.')
+    # Only the master marker: a disabled profile's tuning marker and a capture marker have their own controls.
+    held=ssh(target,'r=clear; for n in boot-pending; do p=/data/eufy-streaming/$n; '
+             'if test -e "$p" || test -L "$p"; then '
+             'if test -f "$p" && test "$(wc -c < "$p")" -le 64 && test "$(cat "$p")" = "$(cat /proc/sys/kernel/random/boot_id)"; then '
+             'test $r = held || r=starting; else r=held; fi; fi; done; echo $r').strip()
+    require(held!='starting','This boot is still confirming its start-up. Wait until status shows the start-up confirmed. No setting changed.')
+    if held!='clear':
+        # Recommend retry only where profile status says it will accept this state.
+        import tuning
+        try:profile=tuning.status(target,ssh)
+        except Stop:profile=None
+        require(not(profile and profile['retry_available']),FALLBACK_HELD+' No setting changed.')
+        require(not(profile and profile['pending_diagnostic']),'An earlier boot that did not finish starting is holding the camera in its start-up fallback, '
+                'and a diagnostic request is waiting for the next boot. Reboot once with reboot <camera> --apply; the camera uses the request up as it starts. '
+                'Then run profile <camera>: if it still offers Retry, run profile <camera> retry --apply and reboot again. No setting changed.')
+        require(not(profile is None or profile['supported']),'An earlier boot that did not finish starting is holding the camera in its start-up fallback, '
+                'and retry cannot clear it yet. Run profile <camera> to see why. No setting changed.')
+        raise Stop('An earlier boot that did not finish starting is holding the camera in its start-up fallback. '
+                   'This firmware has no command that clears it, and an update refuses while it is there. '
+                   'Open an issue with the output of status and recording. No setting changed.')
     if action=='plain':
         require(ssh(target,TIMING_NEEDED).strip()=='ok','This firmware starts MP4 recording only with retained RTSP timing. '
                 'Run timing <camera> rtsp, then timing <camera> persist, first. No setting changed.')

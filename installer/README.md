@@ -116,9 +116,9 @@ needs restoring, it prints the `restore-domain` command to run first. Run
 these from the folder that holds `eufyctl`, or use the full command the
 installer prints.
 
-If it says your computer has no hardware address for the camera, and
-`arp -n CAMERA_IP` in Terminal shows one, run it with Apple's
-`/usr/bin/python3`; it prints that command. If it says the address it sees is
+If your Python's `arp` lookup finds no entry for the camera, the installer
+tries the same lookup through Apple's `/usr/bin/python3`, which sees it on
+some Macs where Homebrew's Python does not. If it says the address it sees is
 not the one your Eufy account records, and the Eufy app's About Device page
 shows the camera at that IP address, add `--camera-mac` with the MAC address
 shown on that page. It must still match what your computer sees there.
@@ -272,7 +272,11 @@ on a Fixed development image; final storage and Pan/Tilt qualification remain.
 Retry also recognizes the legacy H.264/native-SD/16 kHz timing failure when
 its two retained markers identify the same previous boot. It archives those
 markers and preserves the saved codec, recording, timing and profile choices.
-It refuses current, unrelated or diagnostic startup attempts. An interrupted
+Any other fallback left by an earlier boot, whatever the saved recording,
+codec and profile, is cleared the same way: retry copies every start-up
+marker into `recovery-startup-<boot>` on the camera, removes them, and the
+next reboot tries the saved settings again. Retry refuses while the current
+boot owns a marker, during a trial or with a diagnostic request pending. An interrupted
 marker cleanup can resume from its archive; retry never reboots the camera.
 This legacy recovery extension has offline interruption and refusal coverage;
 its camera acceptance is still pending.

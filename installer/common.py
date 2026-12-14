@@ -66,6 +66,27 @@ def audio_level_problem(final):
         return (f'The microphone is silent (peak {peak:g} dB). Check that the camera microphone is not muted '
                 'or turned down in Apple Home and the Eufy app.')
 
+APPLE_PYTHON='/usr/bin/python3'
+_ARP_LINE=r'\bat ([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})\b'
+
+def neighbour_hardware_address(host):
+    """The hardware address this computer has for an IPv4 neighbour, as aa:bb:cc:dd:ee:ff, or None."""
+    import re,sys
+    def parse(out):
+        found=re.search(_ARP_LINE,out or '')
+        return ':'.join(part.zfill(2) for part in found.group(1).lower().split(':')) if found else None
+    seen=parse(subprocess.run(['arp','-n',host],capture_output=True,text=True).stdout)
+    # On some Macs arp started from Homebrew's Python sees no entry that the same arp started from Apple's does.
+    # Only the lookup moves there: the rest of the run needs this interpreter.
+    # Apple's launcher runs the Xcode or Command Line Tools copy, which reports that path.
+    apple=sys.executable==APPLE_PYTHON or sys.executable.startswith(('/Applications/Xcode','/Library/Developer/CommandLineTools/'))
+    if seen is None and sys.platform=='darwin' and not apple and os.path.exists(APPLE_PYTHON):
+        try:
+            seen=parse(subprocess.run([APPLE_PYTHON,'-I','-c','import subprocess,sys;sys.stdout.write(subprocess.run(["arp","-n",sys.argv[1]],capture_output=True,text=True).stdout)',host],
+                                      capture_output=True,text=True,timeout=20).stdout)
+        except (OSError,subprocess.TimeoutExpired):pass
+    return seen
+
 def require(ok, message):
     if not ok:
         raise Stop(message)

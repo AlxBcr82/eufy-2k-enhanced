@@ -34,6 +34,26 @@ if printf '%s\n' "$failed" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
  test ! -L "$state/recovery-$failed"
  read_value archived_capture "$state/recovery-$failed/capture-boot-pending" absent
 else printf 'archived_capture=absent\n'; fi
+# Named after the marker a start-up retry removes last, so it outlasts a reboot.
+key=
+for name in boot-pending tuning-boot-pending recording-boot-pending capture-boot-pending; do
+ if test -f "$state/$name" && test ! -L "$state/$name" && test "$(wc -c < "$state/$name")" -le 64; then key=$(cat "$state/$name"); break; fi
+done
+# One boot ID and its newline, with only commands the camera's busybox has (no head):
+# 37 bytes, a lower-case UUID, and byte for byte that UUID and a newline (no NUL).
+boot_marker() {
+ test -f "$1" && test ! -L "$1" && test "$(wc -c < "$1")" -eq 37 || return 1
+ v=$(cat "$1")
+ case "$v" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) test "$(printf '%s\n' "$v" | md5sum)" = "$(md5sum < "$1")"; return;; esac
+ return 1
+}
+printf 'markers_valid='; valid=yes
+for name in boot-pending tuning-boot-pending recording-boot-pending capture-boot-pending; do
+ if test -e "$state/$name" || test -L "$state/$name"; then boot_marker "$state/$name" || valid=no; fi
+done
+echo "$valid"
+printf 'startup_archive='
+case "$key" in ''|*[!a-z0-9-]*) echo no;; *) if test -d "$state/recovery-startup-$key" && test ! -L "$state/recovery-startup-$key"; then echo yes; else echo no; fi;; esac
 printf 'trial='; if test -e "$state/trial" || test -L "$state/trial"; then echo yes; else echo no; fi
 printf 'enabled='; if test -f "$state/enabled" && test ! -L "$state/enabled" && test ! -e "$state/disabled" && test ! -L "$state/disabled"; then echo yes; else echo no; fi
 printf 'other_pending='; if test -e "$state/boot-pending" || test -L "$state/boot-pending" || test -e "$state/trial" || test -L "$state/trial"; then echo yes; else echo no; fi
@@ -59,7 +79,7 @@ echo "$related"
 '''
 KEYS={'version','configured','selection','selection_status','driver','recording','codec','timing',
       'enabled','other_pending','requests','tuning_pending','recording_pending','capture_pending','related_pending',
-      'startup','boot_id','failed_boot','capture_failed_boot','archived_capture','trial'}
+      'startup','boot_id','failed_boot','capture_failed_boot','archived_capture','trial','startup_archive','markers_valid'}
 
 
 def validate(action, apply):
@@ -81,7 +101,7 @@ def status(target, ssh):
              'selection':('absent','native','steady20-v1','fallback'),
              'recording':('native','plain'),'codec':('h264','h265'),'timing':('off','rtsp','video')}
     for key,values in choices.items():require(rows[key] in values,'Unrecognized streaming profile state: '+key)
-    for key in ('enabled','other_pending','requests','related_pending','trial'):
+    for key in ('enabled','other_pending','requests','related_pending','trial','startup_archive','markers_valid'):
         require(rows[key] in ('yes','no'),'Invalid streaming profile flag.')
     for key in ('tuning_pending','recording_pending','capture_pending'):
         require(rows[key] in ('none','current','previous'),'Invalid streaming startup state.')
@@ -99,11 +119,12 @@ def status(target, ssh):
     if pending:next_rate=None;reason='startup-fallback'
     elif rows['enabled']=='no':next_rate=None;reason='streaming-disabled'
     elif rows['requests']=='yes':next_rate=None;reason='diagnostic-override'
-    retry_ready=(supported and compatible and rows['selection'] in ('fallback','native','absent')
+    # Every retry kind needs each marker to be a whole boot ID.
+    retry_ready=(supported and compatible and rows['markers_valid']=='yes' and rows['selection'] in ('fallback','native','absent')
                  and rows['tuning_pending']=='previous' and rows['related_pending']=='yes'
                  and rows['other_pending']=='no' and rows['requests']=='no')
     uuid=r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
-    legacy_retry=(supported and rows['recording']=='native' and rows['codec']=='h264'
+    legacy_retry=(supported and rows['markers_valid']=='yes' and rows['recording']=='native' and rows['codec']=='h264'
                   and rows['timing'] in ('rtsp','video') and rows['enabled']=='yes' and rows['trial']=='no'
                   and rows['requests']=='no' and rows['tuning_pending']=='none' and rows['recording_pending']=='none'
                   and ((rows['capture_pending']=='previous' and rows['failed_boot']==rows['capture_failed_boot'])
@@ -113,11 +134,22 @@ def status(target, ssh):
                   and ((rows['startup']=='previous-unconfirmed-boot' and rows['selection'] in ('native','absent'))
                        or (rows['startup']=='persistent-tuning-fallback' and rows['selection']=='fallback'
                            and rows['selection_status']=='previous-unconfirmed-boot')))
+    # Any other fallback left by an earlier boot, whatever the saved settings.
+    markers=[rows[key] for key in ('tuning_pending','recording_pending','capture_pending')]
+    master=rows['failed_boot']
+    stale=(supported and rows['enabled']=='yes' and rows['markers_valid']=='yes'
+           and rows['trial']=='no' and rows['requests']=='no' and re.fullmatch(uuid,rows['boot_id']) is not None
+           and 'current' not in markers and master!=rows['boot_id']
+           and ('previous' in markers or master!='absent'))
+    # A start-up retry this boot already began finishes as one; it never turns into a profile save.
+    if stale and rows['startup_archive']=='yes':retry_ready=legacy_retry=False
+    startup_retry=stale and not retry_ready and not legacy_retry
+    kind='steady20' if retry_ready else 'legacy' if legacy_retry else 'startup' if startup_retry else None
     return {'supported':supported,'configured':configured,'boot_selected':rows['selection'],
             'boot_status':rows['selection_status'],'running_bundle': 'steady20' if active else 'off',
             'compatible_settings':compatible,'pending_diagnostic':rows['requests']=='yes',
-            'unconfirmed_boot':'previous' if legacy_retry else rows['tuning_pending'],'other_startup_pending':pending,
-            'retry_available':retry_ready or legacy_retry,'retry_kind':'legacy' if legacy_retry else ('steady20' if retry_ready else None),
+            'unconfirmed_boot':'previous' if legacy_retry or startup_retry else rows['tuning_pending'],'other_startup_pending':pending,
+            'retry_available':kind is not None,'retry_kind':kind,
             'boot_id':rows['boot_id'],'failed_boot':rows['failed_boot'],
             'next_boot_frame_rate':next_rate,'next_boot_reason':reason,
             'camera_changes':False,'playback_verified':False,'hardware_verified':False,
@@ -233,11 +265,115 @@ sync
             'next_boot_frame_rate':after['next_boot_frame_rate']}
 
 
+MARKERS=('capture-boot-pending','recording-boot-pending','tuning-boot-pending','boot-pending')
+
+
+def retry_startup(target,ssh,before,apply):
+    """Clear every start-up marker an earlier boot left; archive them and keep all settings."""
+    plan={'action':'retry','profile':before['configured'],'retry_kind':'startup',
+          'camera_changes':False,'effective':'next normal reboot','reboot_requested':False,
+          'running_process_untouched':True,'settings_preserved':True}
+    if not apply:return plan
+    import re,shlex
+    boot=before['boot_id']
+    require(re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',boot),'Invalid boot identity.')
+    command=GUARD+'''exact /proc/sys/kernel/random/boot_id @BOOT@
+test -f "$state/enabled" && test ! -L "$state/enabled" || exit 1
+for name in disabled trial capture-next-boot audio-driver-next-boot; do
+ test ! -e "$state/$name" && test ! -L "$state/$name" || exit 1
+done
+key=
+for name in boot-pending tuning-boot-pending recording-boot-pending capture-boot-pending; do
+ if test -f "$state/$name" && test ! -L "$state/$name" && test "$(wc -c < "$state/$name")" -le 64; then key=$(cat "$state/$name"); break; fi
+done
+case "$key" in ''|*[!a-z0-9-]*) exit 1;; esac
+test "$key" != @BOOT@
+archive="$state/recovery-startup-$key"
+test ! -L "$archive"
+if test -e "$archive"; then test -d "$archive"; else mkdir "$archive"; fi
+# Byte for byte: command substitution would drop trailing newlines.
+same() { test "$(md5sum < "$1")" = "$(md5sum < "$2")" && test "$(wc -c < "$1")" -eq "$(wc -c < "$2")"; }
+# One boot ID and its newline, with only commands the camera's busybox has (no head):
+# 37 bytes, a lower-case UUID, and byte for byte that UUID and a newline (no NUL).
+boot_marker() {
+ test -f "$1" && test ! -L "$1" && test "$(wc -c < "$1")" -eq 37 || return 1
+ v=$(cat "$1")
+ case "$v" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) test "$(printf '%s\\n' "$v" | md5sum)" = "$(md5sum < "$1")"; return;; esac
+ return 1
+}
+# A claimed marker is removed only if it matches its archived copy; otherwise it goes back.
+settle() {
+ claim="$archive/.claim-$1"
+ if boot_marker "$claim" && same "$archive/$1" "$claim" && test "$(cat "$claim")" != @BOOT@; then rm "$claim"; sync; return 0; fi
+ test ! -e "$state/$1" && test ! -L "$state/$1" && mv "$claim" "$state/$1"
+ sync
+ exit 1
+}
+# Refuse unexpected archive content; do not reuse another operation's folder.
+for path in "$archive"/* "$archive"/.[!.]* "$archive"/..?*; do
+ if test -e "$path" || test -L "$path"; then
+  case "${path##*/}" in @NAMES@|boot-failed) ;; .marker.??????) test -f "$path" && test ! -L "$path" && rm "$path" || exit 1;;
+   .claim-*) # A claim a power cut interrupted.
+    name=${path##*/.claim-}
+    case "$name" in @NAMES@) ;; *) exit 1;; esac
+    test -f "$path" && test ! -L "$path" && test -f "$archive/$name" && test ! -L "$archive/$name" || exit 1
+    test ! -e "$state/$name" && test ! -L "$state/$name" || exit 1
+    settle "$name";;
+   *) exit 1;; esac
+ fi
+done
+keep() {
+ test ! -L "$state/$1" && test ! -L "$archive/$1" || exit 1
+ test -f "$state/$1" && test "$(wc -c < "$state/$1")" -le "$2" || exit 1
+ if test -e "$archive/$1"; then test -f "$archive/$1" && same "$archive/$1" "$state/$1" || exit 1; return 0; fi
+ file=$(mktemp "$archive/.marker.XXXXXX")
+ cat "$state/$1" > "$file"
+ mv "$file" "$archive/$1"
+ file=
+}
+found=
+for name in @MARKERS@; do
+ test ! -L "$state/$name" || exit 1
+ test -e "$state/$name" || continue
+ boot_marker "$state/$name" || exit 1
+ value=$(cat "$state/$name")
+ test "$value" != @BOOT@ || exit 1
+ keep "$name" 64
+ found=1
+done
+test -n "$found"
+if test -e "$state/boot-failed" || test -L "$state/boot-failed"; then keep boot-failed 512; fi
+sync
+# Dependent markers first; the master marker last, as at boot. Remove only a
+# marker whose archived copy still matches: one written since the scan stays.
+for name in @MARKERS@; do
+ test -e "$state/$name" || test -L "$state/$name" || continue
+ test ! -L "$state/$name" && test -f "$archive/$name" && test ! -L "$archive/$name" || exit 1
+ if test "$name" = boot-pending; then
+  # A component marker written since its turn belongs to the current boot: keep the master.
+  for d in capture-boot-pending recording-boot-pending tuning-boot-pending; do
+   test ! -e "$state/$d" && test ! -L "$state/$d" || exit 1
+  done
+ fi
+ mv "$state/$name" "$archive/.claim-$name"
+ settle "$name"
+done
+'''.replace('@BOOT@',shlex.quote(boot)).replace('@MARKERS@',' '.join(MARKERS)).replace('@NAMES@','|'.join(MARKERS))
+    ssh(target,command)
+    after=status(target,ssh)
+    require(after['boot_id']==boot and after['configured']==before['configured'] and after['retry_kind'] is None
+            and after['unconfirmed_boot']=='none' and not after['other_startup_pending'] and not after['pending_diagnostic'],
+            'Retry readback differs; inspect status before rebooting.')
+    return {**plan,'camera_changes':True,'saved_verified':True,'failure_evidence_retained':True,
+            'next_boot_frame_rate':after['next_boot_frame_rate']}
+
+
 def configure(target, action, ssh, apply=False):
     validate(action,apply)
     before=status(target,ssh)
     if action=='status':return before
     if action=='retry' and before['retry_kind']=='legacy':return retry_legacy(target,ssh,before,apply)
+    if action=='retry' and before['retry_kind']=='startup':return retry_startup(target,ssh,before,apply)
     desired='off' if action=='off' else 'steady20'
     plan={'action':action,'profile':desired,'camera_changes':False,
           'effective':'next normal reboot','reboot_requested':False,'running_process_untouched':True}
