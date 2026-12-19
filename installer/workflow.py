@@ -417,15 +417,18 @@ class Connection:
         s,n=configured(state);session(state,fresh=True)
         self.process=subprocess.Popen(['node',str(HERE/'p2p.js'),str(state/'session.json'),n['camera_ip'],'update'],
              stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
-        self.events=queue.Queue()
+        self.events=queue.Queue();self.closed=False
         def reader():
             for line in self.process.stdout:
-                try:self.events.put(json.loads(line))
-                except ValueError:pass
-            self.events.put({'event':'process_exit'})
+                try:r=json.loads(line)
+                except ValueError:continue
+                # The helper ignores 'send' once it has reported the session closed, before it exits.
+                if isinstance(r,dict) and r.get('event') in ('connection_closed','local_or_connection_error'):self.closed=True
+                self.events.put(r)
+            self.closed=True;self.events.put({'event':'process_exit'})
         threading.Thread(target=reader,daemon=True).start()
-    def connect(self):
-        deadline=time.monotonic()+50
+    def connect(self,timeout=50):
+        deadline=time.monotonic()+timeout
         while time.monotonic()<deadline:
             try:r=self.events.get(timeout=1)
             except queue.Empty:continue
@@ -452,6 +455,24 @@ class Connection:
             self.process.terminate()
             try:self.process.wait(timeout=3)
             except subprocess.TimeoutExpired:self.process.kill();self.process.wait()
+
+def reconnect_if_closed(client,state,settle=3,attempts=2):
+    """Some cameras drop the P2P session at the redirect; reconnect before anything is sent."""
+    deadline=time.monotonic()+settle
+    while time.monotonic()<deadline and not client.closed and client.process.poll() is None:time.sleep(0.1)
+    if not client.closed and client.process.poll() is None:return client
+    client.close()
+    from guide import say
+    say('The camera closed the local connection; reconnecting before the update request…','· Reconnecting to the camera…')
+    for attempt in range(attempts):
+        replacement=Connection(state)
+        try:
+            replacement.connect(timeout=22)
+            require(not replacement.closed and replacement.process.poll() is None,'The replacement P2P connection closed at once.')
+            return replacement
+        except BaseException as error:
+            replacement.close()
+            if not isinstance(error,Stop) or attempt+1==attempts:raise
 
 def transfer(state,install):
     s,n=configured(state);session(state,fresh=True)
@@ -511,13 +532,22 @@ def transfer(state,install):
         if install:ble(state)
         else:
             probe_ble=ProbeBluetooth(state);probe_ble.redirect()
+        # The probe's Bluetooth helper restores Eufy's server 100 s after the redirect.
+        redirected=time.monotonic()
+        client=reconnect_if_closed(client,state)
+        require(not client.closed and client.process.poll() is None,'P2P connection closed before update dispatch. No update command sent.')
+        require(install or time.monotonic()<redirected+75,'The probe ran past its Bluetooth redirect window. No update request sent.')
+        # The helper refuses 'send' on a key within two minutes of expiry; reconnecting can use that up.
+        session(state,fresh=True)
         if install:
             # Start this attempt's own journal first: an earlier attempt's log must never speak for this one.
             attempt_id=os.urandom(8).hex();event('attempt',id=attempt_id)
             save(state/'install-attempt.json',{'binding':binding(state),'time':time.time(),'image_sha256':build['sha256'],'outcome':'not_yet_verified','id':attempt_id})
             save(state/'state.json',{'schema':1,'phase':'firmware_dispatch_pending'})
+        # The camera fetches the images after the request; give it the full window from now.
+        server.deadline=time.monotonic()+600
         dispatch_attempted=True;client.send()
-        deadline=time.monotonic()+(600 if install else 75)
+        deadline=time.monotonic()+600 if install else redirected+75
         while time.monotonic()<deadline:
             for result in client.poll_result():
                 event(result.pop('event'),**result)

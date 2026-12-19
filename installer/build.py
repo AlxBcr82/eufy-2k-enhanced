@@ -34,8 +34,13 @@ VENDOR = {
  'appfs.img': ('WMjuQpRfLahPTmNe.T8410_release_V2.3.2.6-appfs.img',13402112,'9ce90d85d8498210ad888633e688da51c1f00549ab7e3e81c8e252c98a5f7d4a'),
  'uImage': ('MG9Xrfb6fLO6UFB4.T8410_release_V2.3.2.6-uImage',1943206,'81fb23e0a1d4565d4a00839741f00a1c5220e09548b901a28850f5441e8a0b8b'),
  'rootfs.img': ('96BXX1S5yeoQF22C.T8410_release_V2.3.2.6-root-uclibc-1.1.ksquashfs',4075520,'58603859f6db7109d3f4a8e89f046ba5549428cd8bc4b5b197881ad3f9971a23'),}
+# Zig for this Mac's CPU; both cross-compile the same camera image.
+ZIGS = {
+ 'arm64': ('zig-aarch64-macos-0.14.1',45903552,'39f3dc5e79c22088ce878edc821dedb4ca5a1cd9f5ef915e9b3cc3053e8faefa'),
+ 'x86_64': ('zig-x86_64-macos-0.14.1',51044512,'b0f8bdfb9035783db58dd6c19d7dea89892acc3814421853e5752fe4573e5f43')}
+ZIG,_size,_digest=ZIGS.get(platform.machine(),ZIGS['arm64'])
 SOURCES = {
- 'zig-aarch64-macos-0.14.1.tar.xz': ('https://ziglang.org/download/0.14.1/zig-aarch64-macos-0.14.1.tar.xz',45903552,'39f3dc5e79c22088ce878edc821dedb4ca5a1cd9f5ef915e9b3cc3053e8faefa'),
+ ZIG+'.tar.xz': ('https://ziglang.org/download/0.14.1/'+ZIG+'.tar.xz',_size,_digest),
  'dropbear-2026.94.tar.bz2': ('https://dropbear.nl/mirror/releases/dropbear-2026.94.tar.bz2',2386978,'e098034a843699200c8c977a991fff73159735bf795d5f72ef672c41a6b1ae81')}
 from clock_build import ARCHIVE as CLOCK_ARCHIVE, URL as CLOCK_URL, SIZE as CLOCK_SIZE, SHA256 as CLOCK_SHA
 SOURCES[CLOCK_ARCHIVE]=(CLOCK_URL,CLOCK_SIZE,CLOCK_SHA)
@@ -52,7 +57,7 @@ def vendor_cache(cache):
     return p
 
 def prepare(state):
-    require(platform.system()=='Darwin' and platform.machine()=='arm64','Initial build supports Apple Silicon macOS only.')
+    require(platform.system()=='Darwin' and platform.machine() in ZIGS,'The build needs macOS on Apple Silicon or Intel.')
     cache=cache_dir()
     for name,(remote,size,digest) in VENDOR.items():
         if os.environ.get('EUFY_GUIDE')!='1':print(f'Verifying vendor {name}…',flush=True)
@@ -162,9 +167,9 @@ def build(state):
     public=' '.join(public.split()[:2])
     out=Path(tempfile.mkdtemp(prefix='build-',dir=state))
     print('Building firmware: preparing the verified sources…',flush=True)
-    extract_archive(cache/'zig-aarch64-macos-0.14.1.tar.xz',out)
+    extract_archive(cache/(ZIG+'.tar.xz'),out)
     extract_archive(cache/'dropbear-2026.94.tar.bz2',out)
-    zig=out/'zig-aarch64-macos-0.14.1/zig';drop=out/'dropbear-2026.94'
+    zig=out/ZIG/'zig';drop=out/'dropbear-2026.94'
     shutil.copyfile(HERE/'assets/localoptions.h',drop/'localoptions.h')
     source=drop/'src/common-session.c';body=source.read_text()
     old='\tses.authstate.pw_dir = m_strdup(pw->pw_dir);'

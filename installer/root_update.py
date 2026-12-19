@@ -166,8 +166,8 @@ def helper_sources():
     return sorted(found)
 
 def helpers(state,record,running=None):
-    from build import cache_dir
-    zig=next(state.glob('build-*/zig-aarch64-macos-0.14.1/zig'),None)
+    from build import cache_dir,ZIG
+    zig=next(state.glob('build-*/'+ZIG+'/zig'),None)
     require(zig is not None,'Built compiler is missing; rebuild preparation.')
     folder=state/'update-tools';folder.mkdir(mode=0o700,exist_ok=True)
     import subprocess

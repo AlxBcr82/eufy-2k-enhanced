@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Owner-operated native streaming installer. macOS/Apple Silicon canary."""
+"""Owner-operated native streaming installer. macOS, Apple Silicon or Intel."""
 import argparse
 import json
 import os
@@ -12,14 +12,14 @@ from common import HERE, Stop, require, private_dir, new_state, load, session, l
 
 def doctor(verbose=True):
     checks={name: bool(shutil.which(name)) for name in ('node','npm','python3','ssh','ssh-keygen','xcrun','make','mksquashfs','unsquashfs','ffmpeg')}
-    checks['macos_arm64'] = platform.system() == 'Darwin' and platform.machine() == 'arm64'
+    checks['macos'] = platform.system() == 'Darwin' and platform.machine() in ('arm64', 'x86_64')
     checks['python_3_12_or_newer'] = sys.version_info >= (3,12)
     if verbose:print(json.dumps(checks,indent=2))
     else:
         from guide import active
         if not active() or not all(checks.values()):
             print('Requirements ready.' if all(checks.values()) else 'Missing requirements: '+', '.join(k for k,v in checks.items() if not v))
-    require(all(checks.values()), 'Install missing prerequisites: Node >=20, Python >=3.12, Xcode command-line tools, squashfs and FFmpeg. Initial canary supports Apple Silicon macOS.')
+    require(all(checks.values()), 'Install missing prerequisites: Node >=20, Python >=3.12, Xcode command-line tools, squashfs and FFmpeg. The installer runs on macOS (Apple Silicon or Intel).')
 
 def main():
     os.umask(0o077)

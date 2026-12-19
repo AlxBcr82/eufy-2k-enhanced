@@ -72,10 +72,12 @@ the camera itself; a matching product name is not enough.
 
 ## Get started
 
-You need an **Apple Silicon Mac** with Python 3.12+, Node.js 20+, the Xcode
+You need a **Mac, Apple Silicon or Intel,** with Python 3.12+, Node.js 20+, the Xcode
 command-line tools, OpenSSH, Make, SquashFS tools and FFmpeg. The first
 installation also needs the camera owner's Eufy account, the camera's SYNC
-button, reliable power and a healthy microSD card.
+button, reliable power and a healthy microSD card. An Intel Mac builds the same
+image byte for byte. That was checked with Intel's Zig, but a whole install
+on an Intel Mac has not been tested here.
 
 ```sh
 python3 installer/eufy_installer.py doctor
